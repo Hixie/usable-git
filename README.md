@@ -70,6 +70,20 @@ git config --global rerere.enabled true
   set.
 
 
+`c abc123`, `c abc123..def456`, `c --separate`
+
+  Show one commit, or the combined diff of an inclusive range of commits.
+  Unlike git's own ranges, `abc123..def456` includes `abc123`. With
+  `--separate`, show each commit of the range on its own. With `--separate`
+  and no revision, show each commit on the current branch that is not on
+  upstream/main, or origin/main when there is no remote named upstream. A
+  merge commit is shown against its first parent. Any further arguments go
+  to `git show` or `git diff`. With no arguments at all, `c` is `git show`.
+
+  `c-test` checks what `c` prints against what git prints for the same
+  commits; run it after changing `c`.
+
+
 `add quux.dart baz.dart`
 
   Add the local files to the repo (stage for commit).
@@ -299,6 +313,17 @@ git config --global rerere.enabled true
   left on screen when it finishes. The barrage runs for two seconds past
   the work; pass `--fast` to stop it the moment the work does, or
   `--no-color` to skip the animation entirely.
+
+## Shared files
+
+Every script that chooses between the upstream and origin remotes reads
+`base-branch` to make the choice: upstream's copy of the main branch in a
+repository that has a remote named upstream, and origin's otherwise, with
+the branch name taken from `$MAIN` when that is set. `base-branch-test`
+checks that choice; run it after changing `base-branch`.
+
+The scripts that rebase read `rebase-or-abort`, which aborts a rebase that
+stops on merge conflicts. `test-rebase-conflict` checks it.
 
 ## Configuration
 

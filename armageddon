@@ -34,7 +34,7 @@
 # last bombs can burn out and reveal the output. Pass --fast to end it the moment
 # the work does, or --no-color to skip the animation entirely.
 
-MAIN="${MAIN:-main}"
+. "$(dirname "$0")/base-branch"
 
 # The status for having examined the repository and stopped because the reset
 # could not be carried through, as against failing partway through a demolition.
@@ -62,11 +62,7 @@ fi
 
 # The source of truth is upstream in a fork, and origin in a repository that
 # has no upstream.
-if (git remote | grep --fixed-strings --line-regexp --quiet 'upstream'); then
-  BASE=upstream
-elif (git remote | grep --fixed-strings --line-regexp --quiet 'origin'); then
-  BASE=origin
-else
+if ! git remote | grep --fixed-strings --line-regexp --quiet "$BASE_REMOTE"; then
   echo 'armageddon needs an upstream or origin remote to reset back to. Consider "nuke" for a single branch.'
   exit 1
 fi
@@ -75,7 +71,7 @@ fi
 # The fork is what the reset main gets pushed to; a repository that has no fork
 # is reset without pushing anything anywhere.
 HAS_FORK=0
-if [ "$BASE" = upstream ] && (git remote | grep --fixed-strings --line-regexp --quiet 'origin'); then
+if [ "$BASE_REMOTE" = upstream ] && (git remote | grep --fixed-strings --line-regexp --quiet 'origin'); then
   HAS_FORK=1
 fi
 
@@ -114,7 +110,7 @@ for arg in "$@"; do
       echo
       echo 'Inside a linked worktree, only that worktree is destroyed: it is wiped'
       echo 'clean, the branch it has checked out is deleted, and it is left detached'
-      echo "at $BASE/$MAIN."
+      echo "at $BASE_REMOTE/$MAIN."
       echo
       echo "$SPARED"
       echo
@@ -150,10 +146,10 @@ if [ "$ASSUME_YES" -ne 1 ]; then
     echo "  * discard all uncommitted changes, and delete untracked + ignored"
     echo "    files apart from any linked worktree inside this one"
     echo "  * delete the branch this worktree has checked out"
-    echo "  * leave the worktree detached at $BASE/$MAIN"
+    echo "  * leave the worktree detached at $BASE_REMOTE/$MAIN"
     echo "$SPARED"
   else
-    echo "This will DESTROY everything in $TOPLEVEL that isn't $BASE/$MAIN:"
+    echo "This will DESTROY everything in $TOPLEVEL that isn't $BASE_REMOTE/$MAIN:"
     echo "  * discard all uncommitted changes, and delete untracked + ignored"
     echo "    files apart from any linked worktree inside this one"
     echo "  * delete every local branch, including $MAIN, apart from any that a"
@@ -196,12 +192,12 @@ work() {
   # Fetch before destroying anything, so that a checkout with no reachable
   # source of truth, or none that has the branch being reset to, is left
   # exactly as it was found rather than emptied and then abandoned.
-  if ! git fetch --prune "$BASE"; then
+  if ! git fetch --prune "$BASE_REMOTE"; then
     : > "$STOPPED"
     exit "$REFUSED"
   fi
-  if ! git rev-parse --verify --quiet "$BASE/$MAIN^{commit}" > /dev/null; then
-    echo "$BASE has no $MAIN branch to reset back to."
+  if ! git rev-parse --verify --quiet "$BASE_REF^{commit}" > /dev/null; then
+    echo "$BASE_REMOTE has no $MAIN branch to reset back to."
     : > "$STOPPED"
     exit "$REFUSED"
   fi
@@ -251,7 +247,7 @@ work() {
     # End detached at the source of truth's main. Detached, because main may
     # be checked out in the primary checkout, and git allows a branch to be
     # checked out in only one worktree at a time.
-    git checkout --detach "$BASE/$MAIN"
+    git checkout --detach "$BASE_REF"
 
     echo
     git status -sb
@@ -288,8 +284,8 @@ work() {
   fi
 
   # Recreate main pointing at, and tracking, the source of truth's main.
-  git checkout -B "$MAIN" "$BASE/$MAIN"
-  git branch --set-upstream-to="$BASE/$MAIN" "$MAIN" > /dev/null
+  git checkout -B "$MAIN" "$BASE_REF"
+  git branch --set-upstream-to="$BASE_REF" "$MAIN" > /dev/null
 
   # Empty the stash.
   git stash clear

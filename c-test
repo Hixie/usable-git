@@ -1,0 +1,124 @@
+#!/bin/bash
+
+# Checks what c shows for single commits, inclusive ranges, and the commits
+# of the current branch, against what git itself shows for the same commits.
+
+set -e
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TEST_DIR=$(mktemp -d)
+trap 'rm -rf "$TEST_DIR"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset MAIN
+export GIT_AUTHOR_NAME='Usable Git Test' GIT_AUTHOR_EMAIL=usable-git@example.com
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+failures=0
+
+fail() {
+  printf 'FAIL: %s\n' "$1"
+  failures=$((failures + 1))
+}
+
+# same NAME C-ARGUMENTS :: GIT-ARGUMENTS checks that c with the first
+# arguments prints what git with the second prints, which must not be
+# empty.
+same() {
+  local name=$1 expected actual
+  local -a c_arguments=()
+  shift
+  while [ "$1" != :: ]; do
+    c_arguments+=("$1")
+    shift
+  done
+  shift
+  actual=$("$SCRIPT_DIR/c" "${c_arguments[@]}" 2>&1) || fail "$name: c exited $?"
+  expected=$(git "$@" 2>&1) || true
+  [ -n "$expected" ] || fail "$name: git $* printed nothing to compare with"
+  [ "$actual" = "$expected" ] || fail "$name: c printed something other than git $*"
+}
+
+# refuses NAME MESSAGE C-ARGUMENTS... checks that c exits with status 2 and
+# prints MESSAGE.
+refuses() {
+  local name=$1 message=$2 output rc=0
+  shift 2
+  output=$("$SCRIPT_DIR/c" "$@" 2>&1) || rc=$?
+  [ "$rc" -eq 2 ] || fail "$name: c exited $rc rather than 2"
+  [ "$output" = "c: $message" ] || fail "$name: c printed \"$output\""
+}
+
+# commit NAME adds a file called NAME and commits it with NAME as the subject.
+commit() {
+  printf '%s\n' "$1" > "$1"
+  git add "$1"
+  git commit --quiet -m "$1"
+}
+
+cd "$TEST_DIR"
+git init --quiet --initial-branch=main project
+cd project
+commit first
+commit second
+git update-ref refs/remotes/origin/main HEAD
+commit third
+git update-ref refs/remotes/upstream/main HEAD
+git update-ref refs/remotes/upstream/trunk HEAD~2
+git switch --quiet --create topic
+commit fourth
+commit fifth
+first=$(git rev-parse HEAD~4)
+second=$(git rev-parse HEAD~3)
+third=$(git rev-parse HEAD~2)
+fourth=$(git rev-parse HEAD~1)
+fifth=$(git rev-parse HEAD)
+empty_tree=$(git hash-object -t tree /dev/null)
+
+same 'no arguments' :: show
+same 'one commit' "$third" :: show --first-parent "$third"
+same 'one commit with arguments' "$third" --stat :: show --first-parent "$third" --stat
+same 'range' "$second..$fourth" :: diff "$first" "$fourth"
+same 'range with arguments' "$second..$fourth" --name-only :: diff "$first" "$fourth" --name-only
+same 'range from the root commit' "$first..$second" :: diff "$empty_tree" "$second"
+same 'separate range' --separate "$second..$fourth" :: show --first-parent "$fourth" "$third" "$second"
+same 'arguments after --' "$second..$fourth" -- third :: diff "$first" "$fourth" -- third
+
+# With no upstream remote, the branch's commits are the ones not on
+# origin/main, which here include third.
+same 'separate branch, origin' --separate :: show --first-parent "$fifth" "$fourth" "$third"
+git remote add upstream https://example.com/project.git
+same 'separate branch, upstream' --separate :: show --first-parent "$fifth" "$fourth"
+same 'separate branch with arguments' --separate --stat :: show --first-parent "$fifth" "$fourth" --stat
+MAIN=trunk same 'separate branch, MAIN' --separate :: show --first-parent "$fifth" "$fourth" "$third" "$second"
+MAIN=missing refuses 'separate branch, no base' 'there is no refs/remotes/upstream/missing to compare with' --separate
+
+refuses 'reversed range' "$fourth is not an ancestor of $second" "$fourth..$second"
+refuses 'open range' "invalid inclusive range: $second.." "$second.."
+refuses 'revision after arguments' 'put the revision before git arguments' --stat "$second..$fourth"
+refuses 'separate revision after arguments' 'put the revision before git arguments' --separate --stat "$second..$fourth"
+same 'arguments and paths without a revision' --stat -- fifth :: show --stat -- fifth
+
+git switch --quiet --detach upstream/main
+output=$("$SCRIPT_DIR/c" --separate 2>&1) || fail "separate on main: c exited $?"
+[ -z "$output" ] || fail 'separate on main: c printed commits that are on main'
+
+# A merge commit shows its changes against its first parent, alone or as
+# part of a separate range.
+git switch --quiet --create side "$second"
+commit side
+git switch --quiet topic
+git merge --quiet --no-edit side
+merge=$(git rev-parse HEAD)
+same 'merge' "$merge" :: show --first-parent "$merge"
+same 'separate merge' --separate "$merge" :: show --first-parent "$merge"
+same 'separate range through a merge' --separate "$fifth..$merge" :: \
+  show --first-parent "$merge" "$(git rev-parse side)" "$fifth"
+same 'separate branch with a merge' --separate :: \
+  show --first-parent $(git rev-list HEAD --not refs/remotes/upstream/main)
+
+"$SCRIPT_DIR/c" --help | grep --quiet '^Usage: c ' || fail 'help: no usage line'
+
+if [ "$failures" -ne 0 ]; then
+  echo "$failures c test(s) failed"
+  exit 1
+fi
+echo 'c tests passed'

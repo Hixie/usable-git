@@ -2,11 +2,6 @@
 
 set -e
 
-MAIN="${MAIN:-main}"
+. "$(dirname "$0")/base-branch"
 
-base_remote=origin
-if (git remote | grep --fixed-strings --line-regexp --quiet 'upstream') then
-  base_remote=upstream
-fi
-
-git branch --set-upstream-to "$base_remote/$MAIN"
+git branch --set-upstream-to "$BASE_REF"

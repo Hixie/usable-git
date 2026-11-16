@@ -2,15 +2,9 @@
 
 set -e
 
-MAIN="${MAIN:-main}"
+. "$(dirname "$0")/base-branch"
 
-if (git remote | grep --fixed-strings --line-regexp --quiet 'upstream') then
-  BASE="refs/remotes/upstream/$MAIN"
-else
-  BASE="refs/remotes/origin/$MAIN"
-fi
-
-if START=$(git merge-base "$BASE" HEAD); then
+if START=$(git merge-base "$BASE_REF" HEAD); then
   :
 else
   MERGE_BASE_STATUS=$?

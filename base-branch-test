@@ -1,0 +1,48 @@
+#!/bin/bash
+
+# Checks which remote and branch base-branch picks as the source of truth.
+
+set -e
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TEST_DIR=$(mktemp -d)
+trap 'rm -rf "$TEST_DIR"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset MAIN
+failures=0
+
+# expect DIRECTORY EXPECTED [NAME=VALUE ...] runs base-branch in DIRECTORY,
+# with the given environment, and compares what it sets, and anything it
+# writes to standard error, with EXPECTED.
+expect() {
+  local directory=$1 expected=$2 actual
+  shift 2
+  actual=$(cd "$directory" && env "$@" bash -c \
+    '. "$1" && printf "%s %s %s" "$MAIN" "$BASE_REMOTE" "$BASE_REF"' \
+    base-branch-test "$SCRIPT_DIR/base-branch" 2>&1)
+  if [ "$actual" != "$expected" ]; then
+    printf 'FAIL in %s: expected "%s", got "%s"\n' "$directory" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+mkdir "$TEST_DIR/outside"
+expect "$TEST_DIR/outside" 'main origin refs/remotes/origin/main'
+
+git init --quiet "$TEST_DIR/plain"
+expect "$TEST_DIR/plain" 'main origin refs/remotes/origin/main'
+
+git -C "$TEST_DIR/plain" remote add origin https://example.com/fork.git
+git -C "$TEST_DIR/plain" remote add upstreamish https://example.com/other.git
+expect "$TEST_DIR/plain" 'main origin refs/remotes/origin/main'
+
+git -C "$TEST_DIR/plain" remote add upstream https://example.com/project.git
+expect "$TEST_DIR/plain" 'main upstream refs/remotes/upstream/main'
+expect "$TEST_DIR/plain" 'trunk upstream refs/remotes/upstream/trunk' MAIN=trunk
+expect "$TEST_DIR/plain" 'main upstream refs/remotes/upstream/main' MAIN=
+
+if [ "$failures" -ne 0 ]; then
+  echo "$failures base-branch test(s) failed"
+  exit 1
+fi
+echo 'base-branch tests passed'

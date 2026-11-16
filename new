@@ -2,18 +2,12 @@
 
 set -e
 
-MAIN="${MAIN:-main}"
+. "$(dirname "$0")/base-branch"
 
 if [[ `git status --porcelain` ]]; then
   echo 'Your branch had uncommitted changes!'
 fi
 
-if (git remote | grep --fixed-strings --line-regexp --quiet 'upstream') then
-  git checkout -B $1 upstream/$MAIN
-  git fetch upstream
-  git rebase upstream/$MAIN
-else
-  git checkout -B $1 origin/$MAIN
-  git fetch origin
-  git rebase origin/$MAIN
-fi
+git checkout -B "$1" "$BASE_REF"
+git fetch "$BASE_REMOTE"
+git rebase "$BASE_REF"

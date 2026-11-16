@@ -394,12 +394,7 @@ if [ -n "$paths" ]; then
   workspace_row="${field_separator}[workspace]${field_separator}${age}${field_separator}(Uncommitted)${field_separator}"
 fi
 
-main_branch=${MAIN:-main}
-if git remote | grep --fixed-strings --line-regexp --quiet 'upstream'; then
-  upstream_ref=refs/remotes/upstream/$main_branch
-else
-  upstream_ref=refs/remotes/origin/$main_branch
-fi
+. "$(dirname "$0")/base-branch"
 if [ "$date_style" = relative ]; then
   log_output=$(git --no-pager log --max-count="$count" --format="$format" "$@")
 else
@@ -425,9 +420,9 @@ fi
 # walks ancestry, so its output also includes commits that are not
 # displayed; only the displayed hashes are kept in the exported set.
 local_only_hashes=
-if [ -n "$log_output" ] && git rev-parse --verify --quiet "$upstream_ref" >/dev/null 2>&1; then
+if [ -n "$log_output" ] && git rev-parse --verify --quiet "$BASE_REF" >/dev/null 2>&1; then
   displayed_hashes=$(printf '%s\n' "$log_output" | cut -d "$field_separator" -f 1)
-  unreachable_hashes=$(printf '%s\n' "$displayed_hashes" | git rev-list --stdin --not "$upstream_ref")
+  unreachable_hashes=$(printf '%s\n' "$displayed_hashes" | git rev-list --stdin --not "$BASE_REF")
   local_only_hashes=$(
     {
       printf '%s\n\n' "$displayed_hashes"
@@ -480,16 +475,16 @@ if [ -n "$replay_objects" ] && mkdir "$replay_objects/info" 2>/dev/null &&
   replay_available=1
 fi
 if [ "$replay_available" -eq 1 ]; then
-  onto_tree=$(git rev-parse "$upstream_ref^{tree}")
+  onto_tree=$(git rev-parse "$BASE_REF^{tree}")
   empty_tree=
   # shellcheck disable=SC2086 # the hashes are separate arguments
   for tip in $(git merge-base --independent $local_only_hashes); do
     [ "$replay_available" -eq 1 ] || break
-    if replay_git replay --onto "$upstream_ref" "$upstream_ref..$tip" \
+    if replay_git replay --onto "$BASE_REF" "$BASE_REF..$tip" \
       >/dev/null 2>&1; then
       continue
     fi
-    already_applied=$newline$(git cherry "$upstream_ref" "$tip" 2>/dev/null |
+    already_applied=$newline$(git cherry "$BASE_REF" "$tip" 2>/dev/null |
       sed -n 's/^- //p')$newline
     head_tree=$onto_tree
     last_commit=
@@ -539,7 +534,7 @@ if [ "$replay_available" -eq 1 ]; then
       esac
     done <<EOF
 $(git --no-pager log --reverse --topo-order --no-merges \
-  --format='%H %T %P' "$upstream_ref..$tip")
+  --format='%H %T %P' "$BASE_REF..$tip")
 EOF
   done
   [ "$replay_available" -eq 1 ] || conflicting_hashes=

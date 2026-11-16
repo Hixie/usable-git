@@ -2,7 +2,7 @@
 
 set -e
 
-MAIN="${MAIN:-main}"
+. "$(dirname "$0")/base-branch"
 
 if ! git rev-parse --git-dir > /dev/null 2>&1; then
   echo 'This is not a git repository.'
@@ -19,13 +19,13 @@ if [[ $(git status --porcelain) ]]; then
   exit 1
 fi
 
-if (git remote | grep --fixed-strings --line-regexp --quiet 'upstream') then
+if [ "$BASE_REMOTE" = upstream ]; then
   echo 'This repo has an upstream. Use "push" to push a branch then merge it there.'
   exit 1
 fi
 
 set -x
 git fetch origin
-git rebase "origin/$MAIN"
-git diff "origin/$MAIN"
+git rebase "$BASE_REF"
+git diff "$BASE_REF"
 git push origin "HEAD:refs/heads/$MAIN"

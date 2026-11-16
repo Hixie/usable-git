@@ -2,8 +2,7 @@
 
 set -e
 
-MAIN="${MAIN:-main}"
-
+. "$(dirname "$0")/base-branch"
 source "$(dirname "$0")/rebase-or-abort"
 
 if ! git rev-parse --git-dir > /dev/null 2>&1; then
@@ -25,13 +24,8 @@ if [[ $(git status --porcelain) ]]; then
   echo 'WARNING! Your branch has uncommitted changes, consider "commit" or "clean".'
 fi
 
-base_remote=origin
-if (git remote | grep --fixed-strings --line-regexp --quiet 'upstream') then
-  base_remote=upstream
-fi
-
-git fetch "$base_remote"
-rebase_or_abort "$base_remote/$MAIN"
+git fetch "$BASE_REMOTE"
+rebase_or_abort "$BASE_REF"
 
 push_log=$(mktemp)
 trap 'rm -f "$push_log"' EXIT

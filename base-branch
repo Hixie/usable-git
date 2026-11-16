@@ -1,0 +1,15 @@
+# Finds the branch that holds the source of truth. The other scripts source
+# this file with ".", so it is written for sh, and bash and zsh read it too.
+#
+# Sets MAIN to the name of the main branch, which is $MAIN when that is set
+# and "main" otherwise; BASE_REMOTE to upstream in a repository that has a
+# remote of that name, and to origin otherwise; and BASE_REF to the full name
+# of that remote's copy of the main branch, refs/remotes/$BASE_REMOTE/$MAIN.
+
+MAIN=${MAIN:-main}
+if git remote 2>/dev/null | grep --fixed-strings --line-regexp --quiet upstream; then
+  BASE_REMOTE=upstream
+else
+  BASE_REMOTE=origin
+fi
+BASE_REF=refs/remotes/$BASE_REMOTE/$MAIN
