@@ -16,6 +16,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -54,7 +55,7 @@ class Options:
                         detail=True, fresh=True, state=None, exit_code=False,
                         require_review=None, excerpt=300,
                         for_seconds=None, github_webhook_relay=None,
-                        landed=False)
+                        landed=False, landed_workflow=None)
         defaults.update(overrides)
         self.__dict__.update(defaults)
 
@@ -3121,6 +3122,362 @@ def whether_a_commit_has_the_merge_is_asked_once_per_state_file():
     print("ok   whether a commit has the merge is asked once per state file"
           if good else f"FAIL asking which commits have the merge: "
                        f"{compares} compares, verdicts {verdicts}")
+    return good
+
+
+@case
+def a_webhook_about_another_workflow_is_not_read_for():
+    """With --landed-workflow, a webhook about a run on main of a workflow
+    it does not name, or about a failing job of one, asks for no read of
+    the runs on main, while one about the workflow it names does, as does
+    any run without it."""
+
+    def heard(workflow, event, rid):
+        watcher = quiet_watcher(Options(landed=workflow is None,
+                                        landed_workflow=workflow))
+        watcher.known["pull"] = pull(state="closed", merged=True)
+        # A watch naming Dashboard lists only its runs.
+        watcher.known["base_runs"] = {
+            **({} if workflow else base_run("1", status="in_progress",
+                                            conclusion=None)),
+            **base_run("2", name="Dashboard", workflow=2,
+                       status="in_progress", conclusion=None)}
+        name = ("Tests", "Dashboard")[rid - 1]
+        # A job's webhook carries neither the workflow's name nor its path.
+        item = {"id": rid, "run_id": rid, "workflow_id": rid} \
+            if event == "workflow_job" else \
+            {"id": rid, "workflow_id": rid, "name": name,
+             "path": f".github/workflows/{name.lower()}.yml@main"}
+        item.update({"event": "push", "head_branch": "main",
+                     "head_sha": MERGE, "status": "completed",
+                     "conclusion": "failure", "run_attempt": 1})
+        return "base_runs" in watcher.hear(event, {"repository": {"id": 7},
+                                                   event: item})
+
+    said = {workflow: [heard(workflow, event, rid)
+                       for event in ("workflow_run", "workflow_job")
+                       for rid in (1, 2)]
+            for workflow in (None, "dashboard.yml")}
+    good = said == {None: [True] * 4,
+                    "dashboard.yml": [False, True, False, True]}
+    print("ok   a webhook about another workflow is not read for" if good
+          else f"FAIL webhooks about runs on main asked for a read: {said}")
+    return good
+
+
+def flow_run(rid, name, status="completed", conclusion="success"):
+    """A run on main of the workflow `name`, which is Tests or Dashboard,
+    whose file is the name in lower case, as GitHub lists it."""
+    return {"id": rid, "name": name,
+            "workflow_id": {"Tests": 1, "Dashboard": 2}[name],
+            "path": f".github/workflows/{name.lower()}.yml",
+            "head_sha": MERGE, "status": status, "conclusion": conclusion,
+            "html_url": f"u{rid}", "run_attempt": 1, "event": "push",
+            "created_at": f"1970-01-01T00:{16 + rid:02d}:00Z"}
+
+
+class Flows(Merged):
+    """Merged, whose runs on main are listed by when they were created,
+    where a run that failed failed in its job "unit", and no run on main
+    came before the merge."""
+
+    def get(self, path, params=None):
+        if "/actions/workflows/" in path:
+            self.asked.append(path)
+            return {"workflow_runs": []}
+        return super().get(path, params)
+
+    def paged(self, path, key=None, per_page=100):
+        if "branch=main" in path:
+            self.asked.append(path)
+            until = path.partition("..")[2]
+            return [given for given in self.runs
+                    if not until or given["created_at"] <= until]
+        if not path.endswith("/jobs"):
+            return super().paged(path, key, per_page)
+        self.asked.append(path)
+        rid = int(path.split("/")[-2])
+        return [{"name": "unit", "conclusion": "failure",
+                 "html_url": f"j{rid}"} for given in self.runs
+                if given["id"] == rid and given["conclusion"] == "failure"]
+
+
+def watch_flows(state, runs, github=Flows, **options):
+    """One --once --landed process on the state file `state`, given the
+    runs on main `runs` by `github`, run until it ends or an hour has
+    passed. A `state` that is a directory is where the state files are
+    kept, each under the name prwatch gives it. Returns what it printed,
+    its verdict, and what it asked GitHub."""
+    clock, real, out = Clock(), prwatch.time, io.StringIO()
+    prwatch.time = clock
+    cache = os.environ.get("XDG_CACHE_HOME")
+    if Path(state).is_dir():
+        os.environ["XDG_CACHE_HOME"], state = state, None
+    gh = github(runs)
+    verdict = None
+    try:
+        with redirect_stdout(out):
+            verdict = prwatch.Watcher(gh, "o", "r", 1, Options(
+                fresh=False, state=state, once=True, for_seconds=3600,
+                **{"landed": options.get("landed_workflow") is None,
+                   **options})).run()
+    except prwatch.TimeUp:
+        pass
+    finally:
+        prwatch.time = real
+        if cache is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = cache
+    return out.getvalue(), verdict, gh.asked
+
+
+@case
+def landed_workflow_ends_once_when_that_run_ends():
+    """--once with --landed-workflow ends when the run of the workflow it names
+    ends, however long the rest of the branch's CI takes.
+
+    Dashboard passes on main while Tests is still going. --landed waits for
+    Tests, and with --verbose prints Dashboard's RUN line without ending.
+    --landed-workflow names Dashboard's file, so the first --once run
+    waits while Dashboard goes, and the next gives LANDED
+    as soon as it passes, naming the run with its link; it never reads
+    Tests. A watch that then names no workflow reads the runs again and
+    waits for Tests, rather than taking the LANDED given for Dashboard, and
+    gives LANDED again, naming both runs, once Tests passes.
+    """
+    tests = flow_run(3, "Tests", "in_progress", None)
+    dashboard = flow_run(2, "Dashboard")
+    going = [tests, flow_run(2, "Dashboard", "in_progress", None)]
+    passed = [tests, dashboard]
+    done = [flow_run(3, "Tests"), dashboard]
+    problems = []
+    decided = "decided on main at mmmmmmmmm: Dashboard (success)  u2"
+    with tempfile.TemporaryDirectory() as directory:
+        state = str(Path(directory) / "all.json")
+        everything = [watch_flows(state, runs) for runs in (going, passed)][1]
+        if everything[1] is not None or "RUN      Dashboard completed " \
+                "success on main at mmmmmmmmm  u2" not in everything[0] or \
+                "VERDICT" in everything[0]:
+            problems.append(f"--landed --verbose gave {everything[1]}:\n"
+                            f"{everything[0]}")
+        state = str(Path(directory) / "dashboard.json")
+        outcomes = [watch_flows(state, runs, verbose=False,
+                                landed_workflow="dashboard.yml")
+                    for runs in (going, passed)]
+        (waiting, none, _), (landed, verdict, asked) = outcomes
+        if waiting or none is not None or verdict != "LANDED" or \
+                tags(landed) != ["VERDICT"] or decided not in landed or \
+                "LANDED — the runs that decide dashboard.yml on main, on " \
+                "commits that contain mmmmmmmmm, have finished" \
+                not in landed or \
+                "Tests" in landed or "u3" in landed or \
+                "repos/o/r/actions/runs/3/jobs" in asked:
+            problems.append(f"naming dashboard.yml gave {none}, then "
+                            f"{verdict}:\n{waiting}{landed}\n{asked}")
+        widened = [watch_flows(directory, runs, verbose=False)
+                   for runs in (passed, done)]
+        (still, none, _), (both, verdict, _) = widened
+        if still or none is not None or verdict != "LANDED" or \
+                decided not in both or "decided on main at mmmmmmmmm: " \
+                "Tests (success)  u3" not in both:
+            problems.append(f"naming no workflow after Dashboard gave {none}, "
+                            f"then {verdict}:\n{still}{both}")
+    return report("--landed-workflow ends --once when that run ends",
+                  problems, "")
+
+
+@case
+def watches_naming_different_workflows_keep_their_own_records():
+    """A watch naming a workflow, and one naming none, each keep a record of
+    their own, so neither wakes its caller again for what the other was
+    told, and neither repeats what it said itself.
+
+    Tests fails while Dashboard goes: the watch naming none reports the
+    job that failed, and the watch naming Dashboard, starting from what it
+    finds, waits. Dashboard then fails too: each reports Dashboard's job
+    and gives RED, and the watch naming none does not report Tests' job
+    again. Run once more, neither says anything."""
+    going = [flow_run(1, "Tests", "in_progress", None),
+             flow_run(2, "Dashboard", "in_progress", None)]
+    tests = [flow_run(1, "Tests", conclusion="failure"), going[1]]
+    both = [tests[0], flow_run(2, "Dashboard", conclusion="failure")]
+    with tempfile.TemporaryDirectory() as directory:
+        said = [watch_flows(directory, runs, verbose=False,
+                            landed_workflow=name)
+                for runs, name in ((going, None), (tests, None),
+                                   (tests, "dashboard.yml"), (both, None),
+                                   (both, "dashboard.yml"), (both, None),
+                                   (both, "dashboard.yml"))]
+    found = [(tags(output), verdict) for output, verdict, _ in said]
+    fails = [[line.split(" — ")[0].split("FAIL")[1].strip()
+              for line in output.splitlines() if " FAIL " in line]
+             for output, _, _ in said]
+    good = found == [([], None), (["FAIL"], "PENDING"), ([], None),
+                     (["FAIL", "VERDICT"], "RED"),
+                     (["FAIL", "VERDICT"], "RED"), ([], None), ([], None)] \
+        and fails[1] == ["Tests / unit"] and \
+        fails[3] == fails[4] == ["Dashboard / unit"]
+    print("ok   watches naming different workflows keep their own records"
+          if good else f"FAIL watches naming different workflows gave "
+                       f"{found}:\n"
+                       + "".join(output for output, _, _ in said))
+    return good
+
+
+@case
+def a_workflow_is_named_by_its_file():
+    """--landed-workflow takes the runs of the workflow in the file it is
+    given the name of, and a run whose path ends in the ref it was read
+    from is still one of them. A name that is not a file's, such as a path
+    or the name a workflow shows, which two workflows can share, is refused
+    at once. Until a run of the workflow is on a commit that
+    contains the merge, a reading says it is waiting for one, and when
+    none has come by --no-ci-grace, the verdict is NO-CI and says so,
+    which is also where a file that no run is in ends, since a workflow
+    that has not run yet cannot be told from one that is not there."""
+    nightly = flow_run(3, "Tests")
+    nightly.update(workflow_id=3, path=".github/workflows/nightly.yml@main")
+    runs = [flow_run(1, "Tests"), flow_run(2, "Dashboard"), nightly]
+    said = {}
+    with tempfile.TemporaryDirectory() as directory:
+        for name, given, status in (
+                ("docs.yml", runs, False), ("dashboard.yml", [], True),
+                ("tests.yaml", [], False),
+                ("nightly.yml", runs, False)):
+            said[name] = watch_flows(
+                str(Path(directory) / f"{len(said)}.json"), given,
+                landed_workflow=name, verbose=False, status=status)[:2]
+    refusals = []
+    for name in ("Dashboard", " ", "tests.yml ",
+                 ".github/workflows/tests.yml"):
+        try:
+            prwatch.main(["1", "--landed-workflow", name])
+            refusals.append("nothing")
+        except SystemExit as refusal:
+            refusals.append(str(refusal))
+    nightly_said = said["nightly.yml"]
+    good = refusals == ["prwatch: --landed-workflow takes the name of a "
+                        "workflow's file, such as tests.yml, rather than "
+                        "its path or the name it shows, which two "
+                        "workflows can share"] * 4 and \
+        said["docs.yml"][1] == "NO-CI" and "VERDICT  NO-CI — docs.yml did " \
+        "not run for a push to main" in said["docs.yml"][0] and \
+        said["dashboard.yml"][1] == "PENDING" and \
+        "PENDING  no run of dashboard.yml on main is on a commit that " \
+        "contains mmmmmmmmm yet" in said["dashboard.yml"][0] and \
+        said["tests.yaml"][1] == "NO-CI" and \
+        "VERDICT  NO-CI — tests.yaml did not run for a push to main that " \
+        "contains mmmmmmmmm in " in said["tests.yaml"][0] and \
+        nightly_said[1] == "LANDED" and \
+        "decided on main at mmmmmmmmm: Tests (success)  u3" in \
+        nightly_said[0] and "u1" not in nightly_said[0]
+    print("ok   a workflow is named by its file" if good
+          else f"FAIL naming workflows gave {said}, and refused "
+               f"{refusals}")
+    return good
+
+
+@case
+def a_run_of_another_workflow_does_not_outlast_its_question():
+    """A run held for --landed-workflow that the workflows that count
+    leave out decides nothing once a watch names no workflow.
+
+    Tests ran on the merge commit and Dashboard only on a later one, so
+    with every workflow counting, only Tests does. Dashboard failing makes
+    a watch naming it RED, a watch naming Tests LANDED, and a watch naming
+    none LANDED too, on Tests alone."""
+    later = flow_run(2, "Dashboard", conclusion="failure")
+    later["head_sha"] = "b" * 40
+    runs = [flow_run(1, "Tests"), later]
+    with tempfile.TemporaryDirectory() as directory:
+        said = [watch_flows(directory, runs, verbose=False,
+                            landed_workflow=name)
+                for name in ("dashboard.yml", "tests.yml", None)]
+    verdicts = [verdict for _, verdict, _ in said]
+    good = verdicts == ["RED", "LANDED", "LANDED"] and \
+        "Dashboard" not in said[1][0] + said[2][0] and \
+        "decided on main at mmmmmmmmm: Tests (success)  u1" in said[1][0]
+    print("ok   a run of another workflow does not outlast its question"
+          if good else f"FAIL a run of another workflow gave {verdicts}:\n"
+                       + "".join(output for output, _, _ in said))
+    return good
+
+
+@case
+def a_verdict_on_runs_that_may_not_be_read_is_given_once():
+    """A token refused the runs on main is given its UNKNOWN verdict once
+    for --landed-workflow, as for --landed, rather than on every --once
+    run, which would wake whoever runs it again and again."""
+
+    class Refused(Flows):
+        def paged(self, path, key=None, per_page=100):
+            if "branch=main" in path:
+                raise prwatch.GitHubError(
+                    "gh: Resource not accessible by integration (HTTP 403)",
+                    403)
+            return super().paged(path, key, per_page)
+
+    with tempfile.TemporaryDirectory() as directory:
+        state = str(Path(directory) / "state.json")
+        said = [watch_flows(state, [], Refused, verbose=False,
+                            landed_workflow="dashboard.yml")[:2]
+                for _ in range(3)]
+    good = said[0][1] == "UNKNOWN" and "VERDICT  UNKNOWN" in said[0][0] and \
+        said[1:] == [("", None)] * 2
+    print("ok   a verdict on runs that may not be read is given once" if good
+          else f"FAIL runs that may not be read gave {said}")
+    return good
+
+
+@case
+def a_state_file_kept_for_another_workflow_is_refused():
+    """A --state file kept for a watch naming one workflow is refused by a
+    watch naming another, or none, rather than taken as the record of what
+    it was told, or overwritten so that the two watches each undo the other.
+    """
+    runs = [flow_run(3, "Tests", "in_progress", None),
+            flow_run(2, "Dashboard")]
+    said = []
+    with tempfile.TemporaryDirectory() as directory:
+        state = str(Path(directory) / "state.json")
+        for name in ("dashboard.yml", None, "tests.yml", "dashboard.yml"):
+            try:
+                said.append(watch_flows(state, runs, verbose=False,
+                                        landed_workflow=name)[1])
+            except SystemExit as refusal:
+                said.append(str(refusal))
+    refused = f"prwatch: {state} is kept for a watch given another " \
+        "--landed-workflow, or none; give each watch a --state of its own"
+    good = said == ["LANDED", refused, refused, "LANDED"]
+    print("ok   a state file kept for another workflow is refused" if good
+          else f"FAIL a state file kept for another workflow gave {said}")
+    return good
+
+
+@case
+def a_merge_names_the_workflow_it_waits_for():
+    """The MERGED line of a watch given --landed-workflow names the
+    workflow it goes on to watch for, and that of one given --landed says
+    it watches for CI."""
+    said = []
+    for name in ("dashboard.yml", None):
+        watcher = quiet_watcher(Options(landed=not name, landed_workflow=name))
+        watcher.known["pull"] = pull()
+        watcher.head = "a" * 40
+        snap = prwatch.Snapshot()
+        snap.pull = pull(state="closed", merged=True)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            watcher.absorb(snap)
+        said.append(out.getvalue())
+    good = "was merged as mmmmmmmmm; watching main for a run of " \
+        "dashboard.yml " \
+        "on a commit that contains it" in said[0] and "was merged as " \
+        "mmmmmmmmm; watching main for CI on a commit that contains it" \
+        in said[1]
+    print("ok   a merge names the workflow it waits for" if good
+          else "FAIL the MERGED lines were:\n" + "".join(said))
     return good
 
 

@@ -71,7 +71,8 @@ EVENTS
   Only the events that call for a response are printed, so that each line
   is worth waking for. --verbose prints every event, and so does --status.
   The events marked * below are printed only then, and so are the ones the
-  notes beside them name.
+  notes beside them name. None of those ends --once, which ends only at a
+  line that calls for a response, whether or not --verbose is given.
 
   WATCHING * the pull request and the commit being watched
   STATUS   * the counts at startup
@@ -88,7 +89,8 @@ EVENTS
   RERUN    * a check, or with --landed a run on the branch the pull
              request merged into, went back to pending
   RUN      * a workflow run started or finished, on the pull request or,
-             with --landed, on the branch it merged into
+             with --landed, on the branch it merged into; to be woken when
+             one workflow's run there ends, see AFTER THE MERGE
   CONFLICT   the branch stopped merging cleanly, or a head commit pushed
              to it does not merge cleanly, or (only with --verbose) the
              base branch moved and it merges cleanly again
@@ -139,7 +141,8 @@ VERDICTS
   MERGED     it was merged
   LANDED     it was merged, and with --landed, the run that decides each
              workflow on the branch it merged into passed or was skipped;
-             AFTER THE MERGE says which runs those are
+             AFTER THE MERGE says which runs those are, and the lines after
+             the verdict name each one
   CLOSED     it was closed without merging
   NO-CI      no check ever appeared for the head commit; with --landed and
              a merged pull request, no workflow ran for a push to the branch
@@ -263,19 +266,23 @@ RUNNING IT FROM AN AGENT
 
   Every run reads and writes the same state file for a pull request,
   whichever of --follow, --once and --status it was given, so no run reports
-  an event that an earlier run reported. With --once, prwatch takes up that
-  file, watches until it prints a line that calls for a response, and exits
-  once the poll that printed it is done. Without --verbose those are the
-  only lines it prints, so each exit calls for one; see EVENTS. When nothing
-  has happened, the line is the verdict, the first time the pull request
-  settles on a head commit or when the verdict changes. An event that leaves
-  the pull request settled on a verdict that is due, such as the failure of
-  its last check, is printed with that verdict, once the picture has held
-  still; an event that leaves it unsettled leaves the verdict to a later
-  run. A pull request that has been merged or closed has nothing left to
-  wait for, so every --once run gives it its verdict and exits. With
-  --landed, a merged pull request has something left to wait for until its
-  verdict is LANDED: the workflow runs on the branch it merged into.
+  an event that an earlier run reported. A watch given --landed-workflow
+  keeps one of its own; see AFTER THE MERGE. With --once, prwatch takes up
+  that file, watches until it prints a line that calls for a response, and
+  exits once the poll that printed it is done. Without --verbose those are
+  the only lines it prints, so each exit calls for one; see EVENTS. With
+  --verbose it prints the other lines as well, and none of them ends it, so
+  a RUN line that is the news you wanted does not wake you; give that
+  workflow's file to --landed-workflow instead. When nothing has happened,
+  the line is the verdict, the first time the pull request settles on a head
+  commit or when the verdict changes. An event that leaves the pull request
+  settled on a verdict that is due, such as the failure of its last check,
+  is printed with that verdict, once the picture has held still; an event
+  that leaves it unsettled leaves the verdict to a later run. A pull request
+  that has been merged or closed has nothing left to wait for, so every
+  --once run gives it its verdict and exits. With --landed, a merged pull
+  request has something left to wait for until its verdict is LANDED: the
+  workflow runs on the branch it merged into.
 
   `--expect HEAD` checks that the commit you have checked out is the one
   the pull request points at. Given a revision such as HEAD or a branch
@@ -363,14 +370,15 @@ AFTER THE MERGE
   push to start another.
 
   The verdict is LANDED when the run that decides each workflow passed or
-  was skipped, and RED when one of them failed. A FAIL line names each job
-  that fails in a run that decides, as soon as the job is found to have
-  failed, with the commit the run is on. A RED verdict names the workflow,
-  the commit and each failed job again, each with its link. Somebody may run
-  the failed run again, so with --once a RED verdict is not the end of the
-  watch: the next --once run waits for news, such as a job of the new
-  attempt failing. When no workflow has run on a commit that contains the
-  merge --no-ci-grace after the merge, the verdict is NO-CI.
+  was skipped, and RED when one of them failed. A LANDED verdict names each
+  run that decides, with its link. A FAIL line names each job that fails in
+  a run that decides, as soon as the job is found to have failed, with the
+  commit the run is on. A RED verdict names the workflow, the commit and
+  each failed job again, each with its link. Somebody may run the failed run
+  again, so with --once a RED verdict is not the end of the watch: the next
+  --once run waits for news, such as a job of the new attempt failing. When
+  no workflow has run on a commit that contains the merge --no-ci-grace
+  after the merge, the verdict is NO-CI.
 
   A merge onto a branch that is already failing fails whatever it holds,
   and the branch is then fixed by a later push rather than by running the
@@ -384,6 +392,27 @@ AFTER THE MERGE
   since a branch that is failing often fails a different few of its
   tests on each run. So a merge that breaks a branch that was failing
   already, and is then reverted, ends in LANDED.
+
+  --landed-workflow FILE counts only the runs of the workflow in the file
+  called FILE, such as tests.yml. It implies --landed. It takes the name of
+  the file, which is all that tells one workflow's file from another's,
+  rather than the name a workflow shows, such as Tests, since two workflows
+  can show the same name. It refuses a FILE that holds a / or does not end
+  in .yml or .yaml. A run counts when its workflow is in FILE, so a workflow
+  the pull request adds can be named, and a FILE that no run is in is taken
+  for a workflow that has not run, so a FILE that is misspelt ends in NO-CI.
+  Everything above holds for that one workflow, including that only the runs
+  a push to the branch started count, and the runs of every other workflow
+  are passed over and not reported. So the first commit that counts is the
+  first one that contains the merge and that the workflow ran for. Use it to
+  be woken when one workflow's run behind the merge ends, without waiting
+  for the rest of the branch's CI: with --once, the verdict is printed, and
+  the watch ends, as soon as that run has ended and the picture has held
+  still. A watch given --landed-workflow FILE keeps a state file of its own,
+  apart from the one a watch naming another workflow, or none, keeps, since
+  what is news, and the verdict, depend on which runs count. A --state file
+  kept for a watch naming another workflow, or none, is refused, since the
+  two watches would each undo the other's record.
 
   Once the merge is seen, the checks, runs and statuses of the pull
   request's head commit decide nothing, and are not read again. Once the
@@ -1381,6 +1410,12 @@ def base_run_item(run):
             "commit": run["head_sha"], "created": run["created_at"]}
 
 
+def named(run, name):
+    """Whether `run` is a run of the workflow in the file called `name`. A
+    run's path can end in the ref it was read from, such as `@main`."""
+    return run["path"].partition("@")[0].rpartition("/")[2] == name
+
+
 def check_item(run):
     return {"name": run["name"], "status": run["status"],
             "conclusion": run.get("conclusion"), "url": run.get("html_url"),
@@ -1461,15 +1496,15 @@ class Snapshot:
 
 def read_snapshot(gh, owner, repo, number, head=None, runs=None,
                   facets=Snapshot.FACETS, pull=None, contains=None,
-                  base_runs=None):
+                  base_runs=None, workflow=None):
     """Read `facets` of the pull request, recording each failure.
 
     The checks are read with the runs, since they can be made from them.
     The facets that belong to the head commit are read for the commit the
     pull request names when it is read, and for `head` when it is not.
     The runs on the branch it merged into are read once the pull request,
-    as read or else as `pull`, says it was merged; `contains` and
-    `base_runs`, the runs an earlier read gave, are passed on to
+    as read or else as `pull`, says it was merged; `contains`, `base_runs`,
+    the runs an earlier read gave, and `workflow` are passed on to
     read_base_runs().
 
     `runs` are the workflow runs an earlier read listed for the commit
@@ -1543,13 +1578,16 @@ def read_snapshot(gh, owner, repo, number, head=None, runs=None,
     if merged and merged.get("merged"):
         attempt("base_runs", lambda: read_base_runs(
             gh, base, merged, {} if contains is None else contains,
-            base_runs))
+            base_runs, workflow))
     return snap
 
 
-def read_base_runs(gh, base, pull, contains, held=None):
+def read_base_runs(gh, base, pull, contains, held=None, workflow=None):
     """The workflow runs that say whether the branch a pull request merged
     into is green behind the merge; see landing_runs().
+
+    Only the runs of the workflow in the file `workflow` are taken, when
+    it is given; see named().
 
     Runs are listed from ten minutes before the merge, since a run and the
     merge are stamped by different parts of GitHub. Once every run that
@@ -1603,6 +1641,8 @@ def read_base_runs(gh, base, pull, contains, held=None):
 
         def take(run):
             sha = run["head_sha"]
+            if workflow is not None and not named(run, workflow):
+                return
             if sha not in contains:
                 compared = gh.get(f"{base}/compare/{merge}...{sha}"
                                   "?per_page=1")
@@ -2053,6 +2093,8 @@ class Watcher:
         self.owed_due = 0.0             # the next read for it; see owe_merge()
         self.pull_read = 0.0            # the last read of the pull request
         self.contains = {}              # commit -> whether it has the merge
+        self.landed = options.landed or options.landed_workflow is not None
+        self.workflow = options.landed_workflow  # the file it was given
         self.state_path = options.state and Path(options.state)
 
     def name(self, number):
@@ -2098,8 +2140,10 @@ class Watcher:
     def default_state_path(self):
         cache = Path(os.environ.get("XDG_CACHE_HOME",
                                     Path.home() / ".cache")) / "prwatch"
-        name = f"{self.gh.hostname}-{self.owner}-{self.repo}-{self.number}.json"
-        return cache / name.replace("/", "_")
+        name = f"{self.gh.hostname}-{self.owner}-{self.repo}-{self.number}"
+        if self.workflow is not None:
+            name += f"-workflow-{self.workflow}"
+        return cache / f"{name}.json".replace("/", "_")
 
     def load_state(self):
         """Take up what the process before this one had read.
@@ -2119,6 +2163,13 @@ class Watcher:
         Whether each commit read so far contains the merge is read back as
         well, since GitHub answers that the same way every time.
 
+        A file is kept for each pull request and each workflow
+        --landed-workflow names, since what has been reported, and the
+        verdict, answer for the runs that count. A file kept for another
+        pull request is ignored, and one kept for another workflow, or for
+        none, is refused, since two watches sharing it would each undo the
+        other's record.
+
         The pace of the polling and the count of quiet polls a verdict
         rests on are not read back. They say how much watching has been
         done rather than what the pull request is.
@@ -2136,6 +2187,11 @@ class Watcher:
             saved = json.loads(path.read_text())
             if saved.get("slug") != self.slug:
                 return
+            if saved.get("landed_workflow") != self.workflow:
+                raise SystemExit(
+                    f"prwatch: {path} is kept for a watch given another "
+                    "--landed-workflow, or none; give each watch a --state "
+                    "of its own")
             self.known.update(saved.get("known", {}))
             self.head = saved.get("head")
             self.merge_state = saved.get("merge_state")
@@ -2161,6 +2217,7 @@ class Watcher:
                                         "expectation":
                                             self.reported_expectation,
                                         "contains": self.contains,
+                                        "landed_workflow": self.workflow,
                                         "known": self.known}))
         except OSError:
             pass
@@ -2180,10 +2237,11 @@ class Watcher:
         # A run left out of two reads in a row was deleted, so after a
         # failed read of the runs, the list is taken as it stands.
         runs = None if self.failures.get("runs") else self.known.get("runs")
+        held = self.known.get("base_runs")
         snap = read_snapshot(self.gh, *self.location, self.number, self.head,
                              runs, self.readable(facets),
-                             self.known.get("pull"), self.contains,
-                             self.known.get("base_runs"))
+                             self.known.get("pull"), self.contains, held,
+                             self.workflow)
         if facets == Snapshot.FACETS:
             self.gh.forget_unread()
         else:
@@ -2208,7 +2266,7 @@ class Watcher:
         watched, the checks, runs and statuses of the pull request's head
         commit decide nothing, and are not read either.
         """
-        later = self.options.landed and self.verdict != "LANDED"
+        later = self.landed and self.verdict != "LANDED"
         head = ("checks", "runs", "statuses") if self.landing() else ()
         return tuple(facet for facet in facets if facet not in head and
                      (facet != "base_runs" or later))
@@ -2220,8 +2278,14 @@ class Watcher:
 
     def landing(self):
         """Whether --landed was given and the pull request was merged."""
-        return bool(self.options.landed and
+        return bool(self.landed and
                     (self.known.get("pull") or {}).get("merged"))
+
+    def runs_of(self):
+        """What the runs that count on the branch it merged into are runs
+        of, for a line to name."""
+        return f"run of {self.workflow}" if self.workflow is not None \
+            else "workflow run"
 
     def merge(self):
         """The merge commit, and the branch it was pushed to."""
@@ -2348,9 +2412,10 @@ class Watcher:
         if pull["state"] != was and was is not None:
             if pull.get("merged"):
                 merge = pull.get("merge_commit_sha")
-                watching = (f"; watching {pull['base']['ref']} for CI on a "
-                            "commit that contains it") \
-                    if self.options.landed else ""
+                what = "CI" if self.workflow is None else f"a {self.runs_of()}"
+                watching = (f"; watching {pull['base']['ref']} for {what} on "
+                            "a commit that contains it") \
+                    if self.landed else ""
                 self.emit("MERGED", f"{self.slug} was merged"
                                     + (f" as {merge[:9]}" if merge else "")
                                     + watching)
@@ -2717,10 +2782,12 @@ class Watcher:
         if not runs:
             waited = time.time() - merged_at(self.known["pull"])
             if waited < self.options.no_ci_grace:
-                return False, (f"no workflow run on {branch} is on a commit "
-                               f"that contains {merge[:9]} yet")
-            return True, (f"no workflow ran for a push to {branch} that "
-                          f"contains {merge[:9]} in {duration(waited)}")
+                return False, (f"no {self.runs_of()} on {branch} is on a "
+                               f"commit that contains {merge[:9]} yet")
+            ran = "no workflow ran" if self.workflow is None \
+                else f"{self.workflow} did not run"
+            return True, (f"{ran} for a push to {branch} that contains "
+                          f"{merge[:9]} in {duration(waited)}")
         deciding = deciding_runs(runs)
         going = sorted(run["name"] for run in deciding.values()
                        if run["status"] != "completed" or
@@ -2739,7 +2806,9 @@ class Watcher:
               "it is still going"] if unsure else [])
         if waiting:
             return False, "; ".join(waiting)
-        return True, (f"the runs that decide each workflow on {branch}, on "
+        each = self.workflow if self.workflow is not None \
+            else "each workflow"
+        return True, (f"the runs that decide {each} on {branch}, on "
                       f"commits that contain {merge[:9]}, have finished")
 
     # -- reporting ---------------------------------------------------------
@@ -2966,6 +3035,11 @@ class Watcher:
         # only with --verbose.
         notes += [self.limited[facet] for facet in sorted(self.limited)]
         notes += self.cut(self.outstanding_lines())
+        if verdict == "LANDED":
+            deciding = deciding_runs(self.known.get("base_runs"))
+            notes += self.cut([f"decided {self.on_base(run)}: {run['name']} "
+                               f"({run['conclusion']})  {run['url']}"
+                               for run in deciding.values()])
         notes.append(pull.get("html_url") or
                      f"https://{self.gh.hostname}/{self.owner}/{self.repo}"
                      f"/pull/{self.number}")
@@ -3593,19 +3667,22 @@ class Watcher:
 
         Only a read says whether the run's commit contains the merge, and
         only a read gives the jobs of a run that failed, so a run that may
-        count is read for rather than put in place. Before any run is held,
-        that is any run. After, it is a run held, a run of a workflow whose
-        every held run was cancelled, a run that passed of a workflow whose
-        run that decides failed on a branch that was failing before the
-        merge as well, any run of a workflow whose run that decides failed
-        while the run before it was still going, since that run ending is
-        news, and a run on the commit the first run held is on, whose
-        workflows are the ones that count. What the webhook says of a
-        run held is kept, for doubt() to hold the read to, unless it is what
-        the watch holds already.
+        count is read for rather than put in place. A run of a workflow
+        --landed-workflow does not name never counts. Otherwise, before any
+        run is held, that is any run. After, it is a run held, a run of a
+        workflow whose every held run was cancelled, a run that passed of a
+        workflow whose run that decides failed on a branch that was failing
+        before the merge as well, any run of a workflow whose run that
+        decides failed while the run before it was still going, since that
+        run ending is news, and a run on the commit the first run held is
+        on, whose workflows are the ones that count. What the webhook says
+        of a run held is kept, for doubt() to hold the read to, unless it is
+        what the watch holds already.
         """
         held = self.known.get("base_runs")
         key = str(run["id"])
+        if self.workflow is not None and not named(run, self.workflow):
+            return set()
         if not held:
             return {"base_runs"}
         if key in held:
@@ -3866,16 +3943,21 @@ def main(argv):
                              "line, and exit")
     ending.add_argument("--once", action="store_true",
                         help="watch until it prints a line that calls for a "
-                             "response, then exit")
+                             "response, then exit; a line only --verbose "
+                             "prints does not end it")
     ending.add_argument("--follow", action="store_true",
                         help="keep watching after it settles")
     parser.add_argument("--verbose", action="store_true",
                         help="print every line, including the ones that "
-                             "call for no response; see EVENTS")
+                             "call for no response, which do not end --once; "
+                             "see EVENTS")
     parser.add_argument("--landed", action="store_true",
                         help="after a merge, watch the branch it merged into "
                              "until CI there ends on a commit that contains "
                              "the merge; see AFTER THE MERGE")
+    parser.add_argument("--landed-workflow", metavar="FILE",
+                        help="--landed, counting only the runs of the "
+                             "workflow in this file, such as tests.yml")
     parser.add_argument("--for", dest="for_seconds", type=float,
                         metavar="SECONDS",
                         help="end the watch at the first wait that would run "
@@ -3940,8 +4022,8 @@ def main(argv):
     parser.add_argument("--state", metavar="FILE",
                         help="where to remember what has been reported")
     parser.add_argument("--exit-code", action="store_true",
-                        help="exit 1 unless the verdict is GREEN or "
-                             "MERGED")
+                        help="exit 1 unless the verdict is GREEN, MERGED "
+                             "or LANDED")
     options = parser.parse_args(argv)
     app = app_from_environment()
     if options.interval is None:
@@ -3962,6 +4044,13 @@ def main(argv):
         raise SystemExit("prwatch: --interval-max is the ceiling on a wait "
                          "that starts at --interval, so it cannot be below "
                          "it")
+    if options.landed_workflow is not None and (
+            "/" in options.landed_workflow or
+            not options.landed_workflow.endswith((".yml", ".yaml"))):
+        raise SystemExit("prwatch: --landed-workflow takes the name of a "
+                         "workflow's file, such as tests.yml, rather than "
+                         "its path or the name it shows, which two "
+                         "workflows can share")
     if options.stall_growth < 1:
         raise SystemExit("prwatch: --stall-growth is how much longer to wait "
                          "before each further STALL report, so it cannot be "

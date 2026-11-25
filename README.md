@@ -265,7 +265,17 @@ git config --global rerere.enabled true
   through runs that later pushes cancelled, to a verdict of LANDED, or RED
   with the workflow, job and commit that failed. When the branch was
   already failing before the merge, the RED verdict says so, and a later
-  run that passes makes it LANDED.
+  run that passes makes it LANDED. A LANDED verdict names the runs it
+  rests on, with their links.
+
+  Add `--landed-workflow FILE` instead where one workflow's run behind
+  the merge is what matters, such as the run that publishes an image
+  that is deployed next. FILE is the name of the workflow's file, such
+  as `dashboard-image.yml`. The verdict then comes when that run ends,
+  without waiting for the rest of that branch's CI, and names the run
+  with its link. `--verbose` does not do this job: it prints a line when
+  any run finishes, but only a line that calls for a response ends
+  `--once`.
 
   Add `--github-webhook-relay HOST:PORT` where a relay passes on GitHub's
   webhooks over the network, and the watch takes each change from the
