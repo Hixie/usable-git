@@ -455,6 +455,19 @@ LISTENING FOR WEBHOOKS
   commit, and the checks and workflow runs of its head commit that the
   watch already holds.
 
+  The relay is a TCP server. It sends every webhook to each watch connected
+  to it, and a watch sends it nothing. Each webhook is sent as its length in
+  bytes, at most 26 MiB, as an unsigned 32-bit number with the most
+  significant byte first, followed by that many bytes: the HTTP request
+  GitHub made to deliver the webhook, as it arrived, from the request line
+  to the end of the body. The watch takes the event from the X-GitHub-Event
+  header, and the payload from the body, which holds the JSON either alone
+  or in the payload field of a form, as the webhook was set to send it. The
+  watch passes over webhooks about other repositories. It does not check
+  their signatures, so only a relay that checks them keeps out webhooks that
+  GitHub did not send. The connection does not use TLS, so it is private
+  only where the network it crosses is, such as a VPN.
+
   GitHub does not promise to deliver webhooks in order. A webhook that puts
   an item earlier than the one held is passed over when GitHub stamped both
   with the time they changed, as it does the pull request, comments and
