@@ -476,8 +476,10 @@ LISTENING FOR WEBHOOKS
   deleted stays deleted, whatever later webhooks say of it. A read that
   puts an item earlier than a webhook did, leaves out an item a webhook
   announced, or says otherwise about it, is believed only when a second
-  read --interval later says the same, since a read can be answered from
-  before a change whose webhook has already arrived.
+  read --interval later goes back on the item too, since a read can be
+  answered from before a change whose webhook has already arrived. A
+  webhook about the item between the two reads makes the second read a
+  first one again.
 
   Some changes come with no webhook that describes them, and those are
   read, no more often than every --interval:
@@ -2107,7 +2109,7 @@ class Watcher:
         self.last_look = time.time()    # the last look at --expect's revision
         self.wanted = set()             # facets a webhook could not describe
         self.gone = set()               # (facet, key) of items deleted
-        self.doubted = set()            # facets a read went back on
+        self.doubted = {}               # facet -> keys a read went back on
         self.announced = {}             # (facet, key) -> what a webhook said
         self.connecting = None          # a Relay being connected to
         self.throttle_told = 0.0        # the throttle a WARN line named
@@ -3389,8 +3391,10 @@ class Watcher:
         read still gives, is kept as held, and the facet is read again
         --interval later. So is a facet whose read leaves out an item a
         webhook announced, or says other than the webhook did about it. A
-        second read that says the same is believed: an app can send its
-        check back to the queue, and a read is the only word on that.
+        second read that goes back on the item too is believed: an app can
+        send its check back to the queue, and a read is the only word on
+        that. A webhook about the item between the two reads makes the
+        second read a first one again; see heard_of().
         """
         for facet in Snapshot.FACETS:
             fresh, held = getattr(snap, facet), self.known.get(facet)
@@ -3407,23 +3411,23 @@ class Watcher:
             # hear_suite().
             heard = fresh_items.keys() | {
                 f"suite {item.get('suite')}" for item in fresh_items.values()}
-            unheard = any(key not in heard or any(
-                fresh_items[key].get(name) != value
-                for name, value in said.items())
-                for key, said in announced.items())
-            if not (behind or unheard) or facet in self.doubted:
-                self.doubted.discard(facet)
-                self.gone -= {(facet, key) for key in behind}
-                for key in announced:
-                    del self.announced[facet, key]
+            unheard = {key for key, said in announced.items()
+                       if key not in heard or any(
+                           fresh_items[key].get(name) != value
+                           for name, value in said.items())}
+            doubts = (behind | unheard) - self.doubted.pop(facet, set())
+            self.gone -= {(facet, key) for key in behind - doubts}
+            for key in announced.keys() - doubts:
+                del self.announced[facet, key]
+            if not doubts:
                 continue
-            self.doubted.add(facet)
+            self.doubted[facet] = doubts
             self.wanted.add(facet)
             if facet == "pull":
                 snap.pull = held
                 continue
             kept = dict(fresh)
-            for key in behind:
+            for key in behind & doubts:
                 kept.pop(key)
                 if key in held:
                     kept[key] = held[key]
@@ -3633,6 +3637,7 @@ class Watcher:
             for, since either the webhook was overtaken or the item has gone
             back, and only a read says which.
             """
+            self.heard_of(facet, key)
             held = self.known.get(facet)
             if held is None or not (new or key in held):
                 self.announced[facet, key] = {}
@@ -3658,6 +3663,7 @@ class Watcher:
         if number == self.number:
             if event == "pull_request":
                 fresh = payload["pull_request"]
+                self.heard_of("pull", "")
                 if progress(fresh) >= progress(pull):
                     snap.pull = fresh
                     if fresh["head"]["sha"] != self.head:
@@ -3679,7 +3685,9 @@ class Watcher:
                 put("reviews", str(review["id"]), review_item(review))
             elif event == "pull_request_review_thread":
                 # Nothing in a thread's webhook says which of two came first.
-                self.announced["threads", field("thread", "node_id")] = {
+                tid = field("thread", "node_id")
+                self.heard_of("threads", tid)
+                self.announced["threads", tid] = {
                     "resolved": action == "resolved"}
                 reads.add("threads")
         elif commit and commit == self.head:
@@ -3718,8 +3726,15 @@ class Watcher:
         if (suite.get("app") or {}).get("slug") != "github-actions" or \
                 suite["id"] in {run.get("suite") for run in held.values()}:
             return set()
-        self.announced[facet, f"suite {suite['id']}"] = {}
+        key = f"suite {suite['id']}"
+        self.heard_of(facet, key)
+        self.announced[facet, key] = {}
         return {facet}
+
+    def heard_of(self, facet, key):
+        """Hold a read after a webhook about an item, should it go back on
+        the item, to a second read of its own; see doubt()."""
+        self.doubted.get(facet, set()).discard(key)
 
     def hear_base_run(self, run):
         """The facets to read for a webhook about a run on the branch the
@@ -3749,6 +3764,7 @@ class Watcher:
             said = {"status": run["status"],
                     "conclusion": run.get("conclusion"),
                     "attempt": run.get("run_attempt", 1)}
+            self.heard_of("base_runs", key)
             if all(held[key][name] == value for name, value in said.items()):
                 return set()
             self.announced["base_runs", key] = said

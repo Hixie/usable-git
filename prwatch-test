@@ -4546,6 +4546,121 @@ def a_read_that_goes_back_on_a_webhook_is_read_twice():
 
 
 @case
+def a_webhook_after_a_doubted_read_is_held_to_a_read_of_its_own():
+    """A webhook about an item after a read went back on it makes the next
+    read that goes back on it a first read again, so what the webhook said
+    is not lost to a read that lags behind it too. That holds for a check
+    held that moves on again, a check not held announced again, a thread
+    resolved again, the pull request, and a run on main. A read that goes
+    back on an item twice with no webhook in between is believed, while the
+    same read is the first to go back on another item. A deleted item stays
+    deleted while a read that still gives it is doubted."""
+    watcher = quiet_watcher(Options())
+    watcher.relay = object()
+
+    def check(status, cid=9):
+        return gh_check(cid=cid, status=status, conclusion="failure"
+                        if status == "completed" else None)
+
+    def at(hour):
+        return {**pull(), "updated_at": f"2026-09-20T{hour}:00:00Z"}
+
+    def move(status, cid):
+        heard_by(watcher, "check_run",
+                 webhook_for(check_run=check(status, cid)))
+
+    def hear(status, hour, *thread_actions):
+        for cid in (9, 10):
+            move(status, cid)
+        for action in thread_actions:
+            heard_by(watcher, "pull_request_review_thread", webhook_for(
+                pull_request={"number": 1}, action=action,
+                thread={"node_id": "t1"}))
+        heard_by(watcher, "pull_request",
+                 webhook_for(action="edited", pull_request=at(hour)))
+
+    watcher.known["checks"]["9"] = prwatch.check_item(check("queued"))
+    watcher.known["checks"]["11"] = prwatch.check_item(check("queued", 11))
+    watcher.known["threads"] = thread()
+    watcher.known["pull"] = at(10)
+    hear("in_progress", 11, "resolved")
+    taken = []
+    for status, hour, then in (
+            ("queued", 10,
+             lambda: hear("completed", 12, "unresolved", "resolved")),
+            ("in_progress", 11, lambda: move("in_progress", 11)),
+            ("in_progress", 11, lambda: None),
+            ("in_progress", 11, lambda: None)):
+        snap = prwatch.Snapshot()
+        snap.checks = {"9": prwatch.check_item(check(status)),
+                       "11": prwatch.check_item(check("queued", 11))}
+        snap.threads = thread()
+        snap.pull = at(hour)
+        watcher.wanted.clear()
+        watcher.doubt(snap)
+        taken.append((snap.checks["9"]["status"],
+                      snap.checks["11"]["status"],
+                      snap.pull["updated_at"][11:13],
+                      sorted(watcher.announced), sorted(watcher.wanted)))
+        with redirect_stdout(io.StringIO()):
+            watcher.absorb(snap)
+        then()
+    held = [("checks", "10"), ("threads", "t1")]
+    doubted = ["checks", "pull", "threads"]
+    problems = []
+    if taken != [("in_progress", "queued", "11", held, doubted),
+                 ("completed", "queued", "12", held, doubted),
+                 ("in_progress", "in_progress", "11", [], ["checks"]),
+                 ("in_progress", "queued", "11", [], [])]:
+        problems.append(f"the reads were taken as {taken}")
+    if watcher.doubted:
+        problems.append(f"the last read left {watcher.doubted} doubted")
+    # With --landed, a webhook that says what is held of a run on main, as
+    # one delivered late does, still holds the read after it.
+    landed = quiet_watcher(Options(landed=True))
+    landed.relay = object()
+    landed.known["pull"] = pull(state="closed", merged=True)
+    landed.known["base_runs"] = base_run("5")
+    statuses = []
+    for late in (True, False, False):
+        snap = prwatch.Snapshot()
+        snap.base_runs = base_run("5", status="in_progress", conclusion=None)
+        landed.doubt(snap)
+        statuses.append(snap.base_runs["5"]["status"])
+        with redirect_stdout(io.StringIO()):
+            landed.absorb(snap)
+        if late:
+            heard_by(landed, "workflow_run",
+                     webhook_for(workflow_run=gh_base_run(5)))
+    if statuses != ["completed", "completed", "in_progress"]:
+        problems.append(f"the reads of the run on main were taken as "
+                        f"{statuses}")
+    # A late edit, stamped before the deletion, does not bring back a
+    # comment whose deletion a lagging read went back on.
+    deleted = quiet_watcher(Options())
+    deleted.relay = object()
+    deleted.known["issue_comments"] = {"1": prwatch.comment_item(
+        gh_comment())}
+
+    def comment_webhook(action, hour):
+        heard_by(deleted, "issue_comment", webhook_for(
+            issue={"number": 1}, action=action,
+            comment=gh_comment(updated=f"2026-09-20T{hour}:00:00Z")))
+
+    comment_webhook("deleted", 11)
+    snap = prwatch.Snapshot()
+    snap.issue_comments = {"1": prwatch.comment_item(gh_comment())}
+    deleted.doubt(snap)
+    with redirect_stdout(io.StringIO()):
+        deleted.absorb(snap)
+    comment_webhook("edited", 10)
+    if "1" in deleted.known["issue_comments"]:
+        problems.append("a late edit brought back a deleted comment")
+    return report("a webhook after a doubted read is held to a read of its "
+                  "own", problems, "")
+
+
+@case
 def a_read_that_misses_what_a_webhook_announced_is_read_again():
     """A thread resolved, or a check first heard of, that a read has not
     caught up with, is read for again rather than lost."""
@@ -5212,8 +5327,9 @@ def a_relayed_watch_hears_of_a_run_github_could_not_start():
     of its own, only one for its check suite, so that is read for, and is
     read again --interval later only when the read leaves the run out. The
     verdict is RED as soon as the run is read, rather than NO-CI once
-    --no-ci-grace is up. The same holds where the token may not read the
-    checks."""
+    --no-ci-grace is up. A suite heard of before the read again, whether
+    another or the same one again, is read for again after that read. The
+    same holds where the token may not read the checks."""
     suite = (300, ("check_suite", webhook_for(action="completed",
                                               check_suite=gh_suite())))
     problems, transcripts = [], ""
@@ -5230,6 +5346,25 @@ def a_relayed_watch_hears_of_a_run_github_could_not_start():
                 "failing run: CI (startup_failure)" not in output:
             problems.append(f"with a read {lag}s behind it did not call the "
                             "pull request RED")
+    # Of suites heard of before the read that the first suite's lag called
+    # for, another one is doubted when that read first leaves it out, and
+    # the same one again makes that read a first read again. A suite a read
+    # leaves out twice is believed to be gone.
+    for sid, shows, verdict in ((78, 400, "VERDICT  RED"),
+                                (78, None, "VERDICT  NO-CI"),
+                                (77, 400, "VERDICT  RED")):
+        name = f"with suite {sid} heard at 330, read from {shows}"
+        later = (330, ("check_suite", webhook_for(
+            action="completed", check_suite=gh_suite(sid=sid))))
+        output, polls, _ = relayed(
+            lambda now: {"run": None} if shows is None or now < shows else
+            {"conclusion": "startup_failure", "jobs": False, "suite": sid},
+            [suite, later], horizon=2000)
+        transcripts += f"{name}:\n{output}"
+        if polls != [0, (300, {"runs"}), (360, {"runs"}), (420, {"runs"})]:
+            problems.append(f"{name}, it read {polls}")
+        if verdict not in output:
+            problems.append(f"{name}, it did not say {verdict}")
     watcher = quiet_watcher(Options())
     watcher.limited["checks"] = "checks: this token may not read them"
     said, asked = heard_by(watcher, *suite[1])
@@ -5374,7 +5509,10 @@ def a_read_for_a_merge_answer_keeps_its_own_pace():
                            horizon=1500, merge=True)
     if checks[6:] != [(1000, {"pull"}), (1060, {"pull"}), (1120, {"pull"}),
                       (1200, {"checks"}), (1240, {"pull"}),
-                      (1260, {"checks"}), (1480, {"pull"})]:
+                      # Check 10 came after the read at 1200, so the read
+                      # at 1260 is the first to leave it out.
+                      (1260, {"checks"}), (1320, {"checks"}),
+                      (1480, {"pull"})]:
         problems.append(f"with checks to read too, it read {checks}")
     return report("a read for a merge answer keeps its own pace", problems,
                   "")
