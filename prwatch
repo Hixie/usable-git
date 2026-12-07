@@ -482,6 +482,9 @@ LISTENING FOR WEBHOOKS
       gives, and whose webhooks carry nothing to put two in order;
     - a check, a job or a workflow run not held, which may be a later
       attempt of one that is, since a read gives only the latest attempt;
+    - a check suite of GitHub Actions that no workflow run held belongs
+      to, since a run that GitHub could not start, which ends with the
+      conclusion startup_failure and no jobs, sends no webhook of its own;
     - a check an app registered, where the token may not read the checks
       and they are counted rather than named;
     - a facet whose last read failed;
@@ -518,9 +521,9 @@ LISTENING FOR WEBHOOKS
 
   The relay is only as complete as the GitHub webhook that feeds it, which
   needs to send these events: pull requests, pull request reviews, review
-  comments and review threads, issue comments, check runs, workflow runs
-  and workflow jobs, commit statuses, and pushes. --status reads once and
-  does not connect.
+  comments and review threads, issue comments, check runs, check suites,
+  workflow runs and workflow jobs, commit statuses, and pushes. --status
+  reads once and does not connect.
 
 WHEN IT STOPS
 
@@ -1402,7 +1405,8 @@ def duration(seconds):
 def run_item(run):
     return {"name": run["name"], "status": run["status"],
             "conclusion": run.get("conclusion"), "url": run.get("html_url"),
-            "attempt": run.get("run_attempt", 1), "event": run.get("event")}
+            "attempt": run.get("run_attempt", 1), "event": run.get("event"),
+            "suite": run.get("check_suite_id")}
 
 
 def base_run_item(run):
@@ -3379,7 +3383,10 @@ class Watcher:
                       progress(item) < progress(held_items[key])}
             announced = {key: said for (place, key), said
                          in self.announced.items() if place == facet}
-            unheard = any(key not in fresh_items or any(
+            # A workflow run is also known by its check suite; see hear().
+            heard = fresh_items.keys() | {
+                f"suite {item.get('suite')}" for item in fresh_items.values()}
+            unheard = any(key not in heard or any(
                 fresh_items[key].get(name) != value
                 for name, value in said.items())
                 for key, said in announced.items())
@@ -3547,7 +3554,9 @@ class Watcher:
         the lines of inline comments and threads. A review thread is known
         by an id that only a read of the threads gives, and its webhooks
         carry nothing to put two of them in order. A check, a job or a
-        workflow run not held may be a later attempt of one that is. And
+        workflow run not held may be a later attempt of one that is. A
+        check suite of GitHub Actions that belongs to no run held may be a
+        run GitHub could not start, which sends no webhook of its own. And
         where this token may not read the checks, a check an app registered
         is one of those counted but not named.
         """
@@ -3645,6 +3654,16 @@ class Watcher:
             item = payload.get(event) or {}
             if event == "workflow_run":
                 put("runs", str(item["id"]), run_item(item), new=False)
+            elif event == "check_suite":
+                # A workflow run GitHub could not start sends no webhook of
+                # its own, only one for the check suite GitHub Actions made
+                # for it, which carries no word of which run that is.
+                held = self.known.get("runs") or {}
+                if (item.get("app") or {}).get("slug") == "github-actions" \
+                        and item["id"] not in {run.get("suite")
+                                               for run in held.values()}:
+                    self.announced["runs", f"suite {item['id']}"] = {}
+                    reads.add("runs")
             elif event == "status":
                 put("statuses", payload["context"], status_item(payload))
             elif "checks" in self.limited:

@@ -146,9 +146,11 @@ def check_run(name, status="completed", conclusion="success", cid=None):
                           "conclusion": conclusion, "url": "u", "app": "a"}}
 
 
-def workflow(name="CI", status="completed", conclusion="success", rid="1"):
+def workflow(name="CI", status="completed", conclusion="success", rid="1",
+             suite=None):
     return {rid: {"name": name, "status": status, "conclusion": conclusion,
-                  "url": "u", "attempt": 1, "event": "pull_request"}}
+                  "url": "u", "attempt": 1, "event": "pull_request",
+                  "suite": suite}}
 
 
 def base_run(rid, commit=MERGE, name="Tests", workflow=1,
@@ -557,22 +559,26 @@ def a_length_of_time_names_two_units_at_most():
 
 @case
 def a_bad_run_without_a_bad_job_is_red():
-    _, watcher, _ = check(
-        "a run that failed with no jobs",
-        {"pull": pull(), "checks": {},
-         "runs": workflow(conclusion="action_required"), "statuses": {},
-         "issue_comments": {}, "review_comments": {}, "reviews": {},
-         "threads": {}},
-        {"pull": pull()})
-    settled, reason = watcher.is_settled()
-    watcher.options.detail = False
-    out = io.StringIO()
-    with redirect_stdout(out):
-        verdict = watcher.final_report(reason, settled)
-    good = verdict == "RED" and "action_required" in out.getvalue()
-    print("ok   a workflow run that failed with no jobs is red" if good
-          else f"FAIL bad run: {verdict} / {out.getvalue()}")
-    return good
+    """A run held for a first-time contributor's approval, and a run GitHub
+    could not start, each end with no jobs."""
+    problems = []
+    for conclusion in ("action_required", "startup_failure"):
+        _, watcher, _ = check(
+            "a run that failed with no jobs",
+            {"pull": pull(), "checks": {},
+             "runs": workflow(conclusion=conclusion), "statuses": {},
+             "issue_comments": {}, "review_comments": {}, "reviews": {},
+             "threads": {}},
+            {"pull": pull()})
+        settled, reason = watcher.is_settled()
+        watcher.options.detail = False
+        out = io.StringIO()
+        with redirect_stdout(out):
+            verdict = watcher.final_report(reason, settled)
+        if verdict != "RED" or conclusion not in out.getvalue():
+            problems.append(f"{conclusion}: {verdict} / {out.getvalue()}")
+    return report("a workflow run that failed with no jobs is red", problems,
+                  "")
 
 
 # -- reading failures -------------------------------------------------------
@@ -2250,24 +2256,27 @@ class RanOut(Exception):
 
 def reading(head="a" * 40, run="completed", conclusion="success",
             comments=None, state="open", merged=False, lint=None,
-            mergeable="clean", base_runs=None):
+            mergeable="clean", base_runs=None, jobs=True, suite=None):
     """One poll of a pull request with one workflow run and one check.
 
     A `lint` of "queued" or "success" adds a second check in that state.
-    A `run` of None is a head no workflow has run for, with no check.
-    `base_runs` are the runs on the branch it merged into, unread if None.
+    A `run` of None is a head no workflow has run for, with no check, and
+    `jobs` false is a run that made no check, such as one GitHub could not
+    start; `suite` is the run's check suite. `base_runs` are the runs on the
+    branch it merged into, unread if None.
     """
     finished = conclusion if run == "completed" else None
     snap = prwatch.Snapshot()
     snap.pull = pull(head=head, state=state, merged=merged,
                      mergeable=mergeable)
     snap.checks = check_run("Test", status=run, conclusion=finished) \
-        if run else {}
+        if run and jobs else {}
     if lint:
         snap.checks.update(check_run(
             "Lint", status="completed" if lint == "success" else lint,
             conclusion=lint if lint == "success" else None))
-    snap.runs = workflow(status=run, conclusion=finished) if run else {}
+    snap.runs = workflow(status=run, conclusion=finished, suite=suite) \
+        if run else {}
     snap.statuses = {}
     snap.issue_comments = comments or {}
     snap.review_comments = {}
@@ -4329,6 +4338,12 @@ def gh_check(cid=9, status="completed", conclusion="failure", sha="a" * 40,
             "head_sha": sha}
 
 
+def gh_suite(sid=77, conclusion="startup_failure", sha="a" * 40,
+             app="github-actions"):
+    return {"id": sid, "head_sha": sha, "status": "completed",
+            "conclusion": conclusion, "app": {"slug": app}}
+
+
 def webhook_for(repository=7, **fields):
     return {"repository": {"id": repository}, **fields}
 
@@ -4388,6 +4403,18 @@ def a_webhook_says_what_a_read_would():
                                    "conclusion": "failure", "html_url": "u",
                                    "run_attempt": 1, "head_sha": "a" * 40}),
          "RUN", set()),
+        ("a run GitHub could not start", "check_suite",
+         webhook_for(action="completed", check_suite=gh_suite()), None,
+         {"runs"}),
+        ("the check suite of a run held", "check_suite",
+         webhook_for(action="completed", check_suite=gh_suite(sid=5)), None,
+         set()),
+        ("a check suite of another app", "check_suite",
+         webhook_for(action="completed", check_suite=gh_suite(app="a-bot")),
+         None, set()),
+        ("a check suite on another commit", "check_suite",
+         webhook_for(action="completed", check_suite=gh_suite(sha="b" * 40)),
+         None, set()),
         ("a commit status failing", "status",
          webhook_for(sha="a" * 40, context="ext", state="failure",
                      target_url="u", updated_at="2026-09-20T10:00:00Z"),
@@ -4410,6 +4437,7 @@ def a_webhook_says_what_a_read_would():
         watcher.known["threads"] = thread()
         watcher.known["checks"]["9"] = prwatch.check_item(
             gh_check(status="in_progress", conclusion=None))
+        watcher.known["runs"] = workflow(suite=5)
         said, asked = heard_by(watcher, event, payload)
         if tag and tag not in said or not tag and said:
             problems.append(f"{name} said {said.strip()!r}")
@@ -5143,6 +5171,40 @@ def a_relayed_watch_wakes_for_the_end_of_the_wait_on_main():
     print("ok   a relayed watch wakes for the end of the wait on main"
           if good else f"FAIL a relayed wait on main read {polls}:\n{output}")
     return good
+
+
+@case
+def a_relayed_watch_hears_of_a_run_github_could_not_start():
+    """A run GitHub could not start ends with no jobs and sends no webhook
+    of its own, only one for its check suite, so that is read for, and is
+    read again --interval later only when the read leaves the run out. The
+    verdict is RED as soon as the run is read, rather than NO-CI once
+    --no-ci-grace is up. The same holds where the token may not read the
+    checks."""
+    suite = (300, ("check_suite", webhook_for(action="completed",
+                                              check_suite=gh_suite())))
+    problems, transcripts = [], ""
+    for lag, reads in ((0, [0, (300, {"runs"})]),
+                       (30, [0, (300, {"runs"}), (360, {"runs"})])):
+        output, polls, _ = relayed(
+            lambda now: {"run": None} if now < 300 + lag else
+            {"conclusion": "startup_failure", "jobs": False, "suite": 77},
+            [suite], horizon=1000)
+        transcripts += f"with a read {lag}s behind:\n{output}"
+        if polls != reads:
+            problems.append(f"with a read {lag}s behind it read {polls}")
+        if "VERDICT  RED" not in output or "NO-CI" in output or \
+                "failing run: CI (startup_failure)" not in output:
+            problems.append(f"with a read {lag}s behind it did not call the "
+                            "pull request RED")
+    watcher = quiet_watcher(Options())
+    watcher.limited["checks"] = "checks: this token may not read them"
+    said, asked = heard_by(watcher, *suite[1])
+    if said or asked != {"runs"}:
+        problems.append(f"without the checks it said {said.strip()!r} and "
+                        f"read {asked}")
+    return report("a relayed watch hears of a run GitHub could not start",
+                  problems, transcripts)
 
 
 @case
