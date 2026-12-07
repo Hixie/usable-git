@@ -154,11 +154,12 @@ def workflow(name="CI", status="completed", conclusion="success", rid="1",
 
 
 def base_run(rid, commit=MERGE, name="Tests", workflow=1,
-             status="completed", conclusion="success", failed=None):
+             status="completed", conclusion="success", failed=None,
+             suite=None):
     """One run a push to main started, as read_base_runs() gives it."""
     run = {rid: {"name": name, "status": status, "conclusion": conclusion,
                  "url": f"u{rid}", "attempt": 1, "event": "push",
-                 "workflow": workflow, "commit": commit,
+                 "suite": suite, "workflow": workflow, "commit": commit,
                  "created": f"2026-10-23T00:{int(rid):02d}:00Z"}}
     if failed:
         run[rid]["failed"] = [{"name": job, "conclusion": "failure",
@@ -4339,9 +4340,10 @@ def gh_check(cid=9, status="completed", conclusion="failure", sha="a" * 40,
 
 
 def gh_suite(sid=77, conclusion="startup_failure", sha="a" * 40,
-             app="github-actions"):
-    return {"id": sid, "head_sha": sha, "status": "completed",
-            "conclusion": conclusion, "app": {"slug": app}}
+             app="github-actions", branch="feature"):
+    return {"id": sid, "head_sha": sha, "head_branch": branch,
+            "status": "completed", "conclusion": conclusion,
+            "app": {"slug": app}}
 
 
 def webhook_for(repository=7, **fields):
@@ -4652,20 +4654,26 @@ def a_run_on_main_is_read_for_while_it_may_count():
     that decides failed on a branch that was failing before the merge as
     well, a run of a workflow whose run that decides failed while the run
     before it was going, and any run before one is held, as well as a job
-    that failed in a run held. A later run of a workflow that is decided is
-    not read for, and nor is a later run that failed of a workflow waiting
-    for one that passes, a later run that passed of a workflow the merge
-    made fail, a run of a workflow that did not run for that commit, a run
-    on another branch, a run no push started, a job that passed, or
-    anything without --landed, before the merge, or once the verdict is
-    LANDED.
+    that failed in a run held. So is the check suite of a run GitHub could
+    not start on the commit whose workflows count, while a workflow's every
+    run was cancelled, or before any run is held, and it is kept for the
+    read to be held to. A later run of a workflow that is decided is not
+    read for, and nor is a later run that failed of a workflow waiting for
+    one that passes, a later run that passed of a workflow the merge made
+    fail, a run of a workflow that did not run for that commit, a run on
+    another branch, a run no push started, a job that passed, the check
+    suite of a later run GitHub could not start once every workflow is
+    decided, of a run that started, of a run held, of another app or on
+    another branch, or anything without --landed, before the merge, or
+    once the verdict is LANDED.
     """
     def watcher(landed=True, merged=True, verdict=None, decided=True,
                 before=None):
         watching = quiet_watcher(Options(landed=landed))
         if merged:
             watching.known["pull"] = pull(state="closed", merged=True)
-        watching.known["base_runs"] = base_run("1", conclusion="cancelled")
+        watching.known["base_runs"] = base_run("1", conclusion="cancelled",
+                                               suite=5)
         if before:
             watching.known["base_runs"].update(base_run(
                 "2", "b" * 40, conclusion="failure"))
@@ -4681,8 +4689,13 @@ def a_run_on_main_is_read_for_while_it_may_count():
             "id": 9, "run_id": run_id, "name": "unit", "status": "completed",
             "conclusion": conclusion, "html_url": "j", "head_sha": "b" * 40})
 
+    def suite(**fields):
+        return webhook_for(action="completed", check_suite=gh_suite(
+            **{"sha": MERGE, "branch": "main", **fields}))
+
     later = "c" * 40
     finished = webhook_for(workflow_run=gh_base_run(2, "b" * 40))
+    unstarted = watcher()
     empty = watcher()
     empty.known["base_runs"] = {}
     cases = [
@@ -4725,14 +4738,31 @@ def a_run_on_main_is_read_for_while_it_may_count():
          {"base_runs"}),
         ("a job that passed in a run held", watcher(), job("success"),
          set()),
+        ("a run GitHub could not start on the commit whose workflows count",
+         unstarted, suite(), {"base_runs"}),
+        ("a run GitHub could not start, of a workflow every run of which "
+         "was cancelled", watcher(decided=False), suite(sha=later),
+         {"base_runs"}),
+        ("a run GitHub could not start before any is held", empty,
+         suite(sha=later), {"base_runs"}),
+        ("a later run GitHub could not start, every workflow decided",
+         watcher(), suite(sha=later), set()),
+        ("the check suite of a run on main that started", watcher(),
+         suite(conclusion="failure"), set()),
+        ("a check suite of another app", watcher(), suite(app="a-bot"),
+         set()),
+        ("the check suite of a run held", watcher(), suite(sid=5), set()),
+        ("a check suite on another branch", watcher(),
+         suite(branch="other"), set()),
+        ("a check suite before the merge", watcher(merged=False), suite(),
+         set()),
         ("a run without --landed", watcher(landed=False), finished, set()),
         ("a run before the merge", watcher(merged=False), finished, set()),
         ("a run after LANDED", watcher(verdict="LANDED"), finished, set()),
     ]
     problems = []
     for name, watching, payload, reads in cases:
-        event = "workflow_job" if "workflow_job" in payload \
-            else "workflow_run"
+        event, = payload.keys() - {"repository", "action"}
         said, asked = heard_by(watching, event, payload)
         if said or asked != reads:
             problems.append(f"{name} said {said.strip()!r} and read {asked}")
@@ -4740,6 +4770,9 @@ def a_run_on_main_is_read_for_while_it_may_count():
     if held != {("base_runs", "2"): {"status": "completed",
                                      "conclusion": "success", "attempt": 1}}:
         problems.append(f"a run held finishing was kept as {held}")
+    if unstarted.announced != {("base_runs", "suite 77"): {}}:
+        problems.append(f"a run GitHub could not start was kept as "
+                        f"{unstarted.announced}")
     merged, opened = watcher(), watcher(merged=False)
     if merged.readable() != ("pull", "issue_comments", "review_comments",
                              "reviews", "threads", "base_runs") or \
@@ -5205,6 +5238,60 @@ def a_relayed_watch_hears_of_a_run_github_could_not_start():
                         f"read {asked}")
     return report("a relayed watch hears of a run GitHub could not start",
                   problems, transcripts)
+
+
+@case
+def a_relayed_watch_hears_of_a_run_on_main_github_could_not_start():
+    """A relayed --landed watch reads main's runs for the check suite of a
+    run on main GitHub could not start, the only webhook such a run sends,
+    and reads them again --interval later only when the read leaves the run
+    out. It gives the verdict a watch that polls gives for the same runs.
+    The check suite of a run that started costs no read."""
+    merged = {**pull(state="closed", merged=True,
+                     merged_at="1970-01-01T00:16:40Z"),
+              "updated_at": "2026-09-20T12:00:00Z"}
+    runs = base_run("1", conclusion="startup_failure", suite=77)
+    runs["1"]["before"] = "ok"
+    webhooks = [
+        (1000, ("pull_request", webhook_for(action="closed",
+                                            pull_request=merged))),
+        (1050, ("check_suite", webhook_for(action="completed",
+                                           check_suite=gh_suite(
+                                               66, "success", "b" * 40,
+                                               branch="main")))),
+        (1100, ("check_suite", webhook_for(action="completed",
+                                           check_suite=gh_suite(
+                                               sha=MERGE, branch="main"))))]
+
+    def last_verdict(output):
+        return [line.partition("VERDICT")[2] for line in output.splitlines()
+                if "VERDICT" in line][-1:]
+
+    with tempfile.TemporaryDirectory() as directory:
+        polled, _, verdict = process(
+            str(Path(directory) / "state.json"),
+            [{"state": "closed", "merged": True, "base_runs": runs}] * 10,
+            landed=True)
+    polled = last_verdict(polled)
+    problems, transcripts = [], ""
+    if verdict != "RED" or "RED" not in polled[0]:
+        problems.append(f"a watch that polls gave {verdict}: {polled}")
+    for lag, reads in ((0, [(1100, {"base_runs"})]),
+                       (30, [(1100, {"base_runs"}), (1160, {"base_runs"})])):
+        output, polls, _ = relayed(
+            lambda now: {} if now < 1000 else
+            {"state": "closed", "merged": True,
+             "base_runs": {} if now < 1100 + lag else runs},
+            webhooks, horizon=2000, landed=True)
+        transcripts += f"with a read {lag}s behind:\n{output}"
+        if polls != [0, (1000, {"base_runs"})] + reads:
+            problems.append(f"with a read {lag}s behind it read {polls}")
+        heard = last_verdict(output)
+        if heard != polled:
+            problems.append(f"with a read {lag}s behind it gave {heard}, "
+                            f"not {polled}")
+    return report("a relayed watch hears of a run on main GitHub could not "
+                  "start", problems, transcripts)
 
 
 @case
