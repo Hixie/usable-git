@@ -473,13 +473,17 @@ LISTENING FOR WEBHOOKS
   with the time they changed, as it does the pull request, comments and
   commit statuses. Otherwise it is read for, since either it was overtaken
   or the item really went back, and only a read says which. A comment once
-  deleted stays deleted, whatever later webhooks say of it. A read that
-  puts an item earlier than a webhook did, leaves out an item a webhook
-  announced, or says otherwise about it, is believed only when a second
-  read --interval later goes back on the item too, since a read can be
-  answered from before a change whose webhook has already arrived. A
-  webhook about the item between the two reads makes the second read a
-  first one again.
+  deleted stays deleted, whatever later webhooks say of it. A read can be
+  answered from before a change whose webhook has already arrived, so a
+  read that goes back on an item is believed only when a second read
+  --interval later goes back on it too. A read goes back on an item when
+  it puts the item earlier than the one held, still gives an item a
+  webhook deleted, leaves out an item a webhook announced, or says
+  otherwise than a webhook did about it. A webhook about the item between
+  the two reads makes the second read a first one again. What was heard of
+  the checks, runs and statuses of a head commit goes when the head moves,
+  and a read that names a head from before a push already heard of is
+  read again.
 
   Some changes come with no webhook that describes them, and those are
   read, no more often than every --interval:
@@ -1508,6 +1512,8 @@ def progress(item):
 class Snapshot:
     FACETS = ("pull", "checks", "runs", "statuses", "issue_comments",
               "review_comments", "reviews", "threads", "base_runs")
+    # The facets that belong to the head commit.
+    OF_HEAD = ("checks", "runs", "statuses")
 
     def __init__(self):
         for facet in self.FACETS:
@@ -2108,9 +2114,10 @@ class Watcher:
         self.last_tick = time.time()    # the last step --stability counted
         self.last_look = time.time()    # the last look at --expect's revision
         self.wanted = set()             # facets a webhook could not describe
-        self.gone = set()               # (facet, key) of items deleted
-        self.doubted = {}               # facet -> keys a read went back on
-        self.announced = {}             # (facet, key) -> what a webhook said
+        # facet -> key -> what a read is to show of the item; see hold_to()
+        self.heard = {facet: {} for facet in Snapshot.FACETS}
+        # facet -> keys the last read went back on; see doubt()
+        self.doubted = {facet: set() for facet in Snapshot.FACETS}
         self.connecting = None          # a Relay being connected to
         self.throttle_told = 0.0        # the throttle a WARN line named
         self.last_digest = None
@@ -2293,7 +2300,7 @@ class Watcher:
         commit decide nothing, and are not read either.
         """
         later = self.landed and self.verdict != "LANDED"
-        head = ("checks", "runs", "statuses") if self.landing() else ()
+        head = Snapshot.OF_HEAD if self.landing() else ()
         return tuple(facet for facet in facets if facet not in head and
                      (facet != "base_runs" or later))
 
@@ -2415,11 +2422,12 @@ class Watcher:
                                "here is about a commit nobody is waiting on")
                 self.emit("RETARGET", f"head moved {self.head[:9]} → "
                                       f"{sha[:9]}{trailer}")
-            # Everything commit-shaped starts over. Comments and threads do
-            # not: they survive a push, and clearing them would re-announce
-            # every one of them as new.
-            for facet in ("checks", "runs", "statuses"):
+            # Everything commit-shaped starts over, and so does what webhooks
+            # said of it. Comments and threads do not: they survive a push,
+            # and clearing them would re-announce every one of them as new.
+            for facet in Snapshot.OF_HEAD:
                 self.known[facet] = None
+                self.heard[facet], self.doubted[facet] = {}, set()
             self.merge_state = "unknown"
             self.settled_polls = 0
             self.reported_settled = False
@@ -3325,8 +3333,12 @@ class Watcher:
             except RelayLost as lost:
                 self.relay.close()
                 self.relay = None
-                self.doubted.clear()
-                self.announced.clear()
+                # The polls that follow are believed as they stand, but a
+                # deleted item stays deleted.
+                for facet, items in self.heard.items():
+                    self.heard[facet] = {key: None for key, said
+                                         in items.items() if said is None}
+                    self.doubted[facet] = set()
                 self.settled_polls = 0
                 self.emit("WARN", f"{lost}; polling until it can be "
                                   "reached again")
@@ -3381,57 +3393,66 @@ class Watcher:
             self.last_read = time.time()
 
     def doubt(self, snap):
-        """Believe a read that goes back on a webhook only once it is read
-        twice.
+        """Believe a read that goes back on what was heard of an item only
+        once it is read twice.
 
         A read can answer from before a change whose webhook has already
         been heard. Taken as it stands, it would put the earlier state back
-        and report that as news, and no webhook would come to undo it. So an
-        item a read gives as earlier than the one held, or a deleted item a
-        read still gives, is kept as held, and the facet is read again
-        --interval later. So is a facet whose read leaves out an item a
-        webhook announced, or says other than the webhook did about it. A
-        second read that goes back on the item too is believed: an app can
-        send its check back to the queue, and a read is the only word on
-        that. A webhook about the item between the two reads makes the
-        second read a first one again; see heard_of().
+        and report that as news, and no webhook would come to undo it. So a
+        read goes back on an item when it gives the item as earlier than the
+        one held, or shows other than a webhook said it is to; see
+        hold_to(). What is held of such an item is kept, and the facet is
+        read again --interval later. A second read that goes back on the
+        item too is believed: an app can send its check back to the queue,
+        and a read is the only word on that. A webhook about the item
+        between the two reads makes the second read a first one again; see
+        heard_of(). What a read shows as a webhook said is let go of, and so
+        is what a read is believed over, but a deletion stays.
+
+        The checks, runs and statuses are read for the head commit the read
+        of the pull request names. When that is a new head, they are not
+        held to anything, since nothing has been read or heard of that
+        commit yet. When the read of the pull request lags behind a push
+        already heard of, so that it names a commit other than the head
+        held, they are read again.
         """
+        read_for = snap.pull["head"]["sha"] if snap.pull else self.head
         for facet in Snapshot.FACETS:
             fresh, held = getattr(snap, facet), self.known.get(facet)
-            if fresh is None or held is None:
+            if fresh is None:
                 continue
-            fresh_items = {"": fresh} if facet == "pull" else fresh
-            held_items = {"": held} if facet == "pull" else held
-            behind = {key for key, item in fresh_items.items()
-                      if (facet, key) in self.gone or key in held_items and
-                      progress(item) < progress(held_items[key])}
-            announced = {key: said for (place, key), said
-                         in self.announced.items() if place == facet}
+            # The pull request comes first in FACETS, so by now snap.pull is
+            # the one held, when this read of it was doubted.
+            if facet in Snapshot.OF_HEAD and read_for != self.head:
+                if read_for != snap.pull["head"]["sha"]:
+                    setattr(snap, facet, None)
+                    self.wanted.add(facet)
+                continue
+            if facet == "pull":
+                fresh, held = {"": fresh}, held and {"": held}
+            held, heard = held or {}, self.heard[facet]
             # A workflow run is also known by its check suite; see
             # hear_suite().
-            heard = fresh_items.keys() | {
-                f"suite {item.get('suite')}" for item in fresh_items.values()}
-            unheard = {key for key, said in announced.items()
-                       if key not in heard or any(
-                           fresh_items[key].get(name) != value
-                           for name, value in said.items())}
-            doubts = (behind | unheard) - self.doubted.pop(facet, set())
-            self.gone -= {(facet, key) for key in behind - doubts}
-            for key in announced.keys() - doubts:
-                del self.announced[facet, key]
+            given = fresh.keys() | {
+                f"suite {item.get('suite')}" for item in fresh.values()}
+            back = {
+                key for key, item in fresh.items()
+                if key in held and progress(item) < progress(held[key])} | {
+                key for key, said in heard.items()
+                if (key in fresh if said is None else key not in given or any(
+                    fresh[key].get(name) != value
+                    for name, value in said.items()))}
+            doubts = self.doubted[facet] = back - self.doubted[facet]
+            for key in heard.keys() - doubts:
+                if heard[key] is not None or key in back:
+                    del heard[key]
             if not doubts:
                 continue
-            self.doubted[facet] = doubts
             self.wanted.add(facet)
-            if facet == "pull":
-                snap.pull = held
-                continue
-            kept = dict(fresh)
-            for key in behind & doubts:
-                kept.pop(key)
-                if key in held:
-                    kept[key] = held[key]
-            setattr(snap, facet, kept)
+            kept = {key: item for key, item in fresh.items()
+                    if key not in doubts}
+            kept.update((key, held[key]) for key in doubts if key in held)
+            setattr(snap, facet, kept.get("") if facet == "pull" else kept)
 
     def listen(self, settled):
         """Wait for webhooks, and bring the picture up to date with them.
@@ -3631,26 +3652,30 @@ class Watcher:
 
             With `new` false, an item not held is read for instead. A check
             run again is a new check, and a read gives only the newest of a
-            check's attempts, so the one it replaces goes. An item earlier
-            than the one held was overtaken when GitHub stamped both with
-            the time they changed, and is passed over. Otherwise it is read
-            for, since either the webhook was overtaken or the item has gone
-            back, and only a read says which.
+            check's attempts, so the one it replaces goes. An item deleted
+            stays deleted. An item earlier than the one held was overtaken
+            when GitHub stamped both with the time they changed, and is
+            passed over. Otherwise it is read for, since either the webhook
+            was overtaken or the item has gone back, and only a read says
+            which.
             """
-            self.heard_of(facet, key)
+            gone = self.heard[facet].get(key, {}) is None
             held = self.known.get(facet)
+            if gone or not item:
+                self.hold_to(facet, key, None)
+            elif held is None or key not in held:
+                self.hold_to(facet, key, {})
+            else:
+                self.heard_of(facet, key)
             if held is None or not (new or key in held):
-                self.announced[facet, key] = {}
                 reads.add(facet)
                 return
-            if item and (facet, key) in self.gone:
+            if item and gone:
                 return
             if item and key in held and progress(item) < progress(held[key]):
                 if not item.get("updated"):
                     reads.add(facet)
                 return
-            if not item:
-                self.gone.add((facet, key))
             value = dict(getattr(snap, facet) or held)
             value.pop(key, None)
             if item:
@@ -3685,10 +3710,8 @@ class Watcher:
                 put("reviews", str(review["id"]), review_item(review))
             elif event == "pull_request_review_thread":
                 # Nothing in a thread's webhook says which of two came first.
-                tid = field("thread", "node_id")
-                self.heard_of("threads", tid)
-                self.announced["threads", tid] = {
-                    "resolved": action == "resolved"}
+                self.hold_to("threads", field("thread", "node_id"),
+                             {"resolved": action == "resolved"})
                 reads.add("threads")
         elif commit and commit == self.head:
             item = payload.get(event) or {}
@@ -3720,21 +3743,27 @@ class Watcher:
         startup_failure and no jobs, and sends no webhook of its own, only
         one for its check suite, which names neither the run nor its
         workflow. So a suite of GitHub Actions that no run held belongs to
-        is read for, and kept for doubt() to hold the read to.
+        is read for, and a read is held to giving a run of the suite.
         """
         held = self.known.get(facet) or {}
         if (suite.get("app") or {}).get("slug") != "github-actions" or \
                 suite["id"] in {run.get("suite") for run in held.values()}:
             return set()
-        key = f"suite {suite['id']}"
-        self.heard_of(facet, key)
-        self.announced[facet, key] = {}
+        self.hold_to(facet, f"suite {suite['id']}", {})
         return {facet}
 
     def heard_of(self, facet, key):
         """Hold a read after a webhook about an item, should it go back on
         the item, to a second read of its own; see doubt()."""
-        self.doubted.get(facet, set()).discard(key)
+        self.doubted[facet].discard(key)
+
+    def hold_to(self, facet, key, said):
+        """Hold the reads after a webhook about an item to what it said:
+        with None, that the item was deleted, so a read is not to give it,
+        and otherwise that a read is to give it, with the values `said`
+        names; see doubt()."""
+        self.heard_of(facet, key)
+        self.heard[facet][key] = said
 
     def hear_base_run(self, run):
         """The facets to read for a webhook about a run on the branch the
@@ -3751,7 +3780,7 @@ class Watcher:
         decides failed while the run before it was still going, since that
         run ending is news, and a run on the commit the first run held is
         on, whose workflows are the ones that count. What the webhook says
-        of a run held is kept, for doubt() to hold the read to, unless it is
+        of a run held is read for, and the read held to it, unless it is
         what the watch holds already.
         """
         held = self.known.get("base_runs")
@@ -3767,7 +3796,7 @@ class Watcher:
             self.heard_of("base_runs", key)
             if all(held[key][name] == value for name, value in said.items()):
                 return set()
-            self.announced["base_runs", key] = said
+            self.hold_to("base_runs", key, said)
             return {"base_runs"}
         first = held[min(held, key=int)]["commit"]
         workflow = run.get("workflow_id")

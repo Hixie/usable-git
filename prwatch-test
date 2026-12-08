@@ -4358,6 +4358,19 @@ def heard_by(watcher, event, payload):
     return out.getvalue(), reads
 
 
+def held_to(watcher):
+    """The (facet, key) of each item a watcher holds reads to what a
+    webhook said of."""
+    return sorted((facet, key) for facet, items in watcher.heard.items()
+                  for key in items)
+
+
+def went_back_on(watcher):
+    """The (facet, key) of each item the last read went back on."""
+    return sorted((facet, key) for facet, keys in watcher.doubted.items()
+                  for key in keys)
+
+
 @case
 def a_webhook_says_what_a_read_would():
     """Each kind of webhook is reported as the read it stands in for."""
@@ -4517,7 +4530,7 @@ def a_read_that_goes_back_on_a_webhook_is_read_twice():
     watcher.known["issue_comments"] = {"1": newer}
     watcher.known["pull"] = {**pull(state="closed", merged=True),
                              "updated_at": "2026-09-20T12:00:00Z"}
-    watcher.gone.add(("review_comments", "7"))
+    watcher.hold_to("review_comments", "7", None)
     watcher.known["review_comments"] = {}
 
     def lagging():
@@ -4534,7 +4547,7 @@ def a_read_that_goes_back_on_a_webhook_is_read_twice():
     second = lagging()
     watcher.doubt(second)
     believed = (second.issue_comments["1"]["body"], second.pull["state"],
-                sorted(second.review_comments), sorted(watcher.doubted))
+                sorted(second.review_comments), went_back_on(watcher))
     problems = []
     if doubted != ("newer", "closed", [], ["issue_comments", "pull",
                                            "review_comments"]):
@@ -4601,20 +4614,20 @@ def a_webhook_after_a_doubted_read_is_held_to_a_read_of_its_own():
         taken.append((snap.checks["9"]["status"],
                       snap.checks["11"]["status"],
                       snap.pull["updated_at"][11:13],
-                      sorted(watcher.announced), sorted(watcher.wanted)))
+                      held_to(watcher), sorted(watcher.wanted)))
         with redirect_stdout(io.StringIO()):
             watcher.absorb(snap)
         then()
     held = [("checks", "10"), ("threads", "t1")]
-    doubted = ["checks", "pull", "threads"]
+    wanted = ["checks", "pull", "threads"]
     problems = []
-    if taken != [("in_progress", "queued", "11", held, doubted),
-                 ("completed", "queued", "12", held, doubted),
+    if taken != [("in_progress", "queued", "11", held, wanted),
+                 ("completed", "queued", "12", held, wanted),
                  ("in_progress", "in_progress", "11", [], ["checks"]),
                  ("in_progress", "queued", "11", [], [])]:
         problems.append(f"the reads were taken as {taken}")
-    if watcher.doubted:
-        problems.append(f"the last read left {watcher.doubted} doubted")
+    if went_back_on(watcher):
+        problems.append(f"the last read left {went_back_on(watcher)} doubted")
     # With --landed, a webhook that says what is held of a run on main, as
     # one delivered late does, still holds the read after it.
     landed = quiet_watcher(Options(landed=True))
@@ -4691,11 +4704,228 @@ def a_read_that_misses_what_a_webhook_announced_is_read_again():
     problems = []
     if doubted != ["checks", "threads"]:
         problems.append(f"a read that missed both was doubted for {doubted}")
-    if watcher.announced or watcher.doubted or watcher.wanted:
-        problems.append(f"a read that caught up left {watcher.announced}, "
-                        f"{watcher.doubted} and {watcher.wanted}")
+    if held_to(watcher) or went_back_on(watcher) or watcher.wanted:
+        problems.append(f"a read that caught up left {held_to(watcher)} "
+                        f"held to, {went_back_on(watcher)} doubted and "
+                        f"{watcher.wanted} wanted")
     return report("a read that misses what a webhook announced is read again",
                   problems, "")
+
+
+def read_by(watcher, **facets):
+    """What a watcher listening to a relay says when it reads `facets`, the
+    facets it then wants read again, and the snapshot as it was absorbed."""
+    snap = prwatch.Snapshot()
+    for facet, value in facets.items():
+        setattr(snap, facet, value)
+    watcher.wanted.clear()
+    watcher.doubt(snap)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        watcher.absorb(snap)
+    return out.getvalue(), sorted(watcher.wanted), snap
+
+
+@case
+def a_comment_a_webhook_announced_is_held_to_a_second_read():
+    """A new comment heard of from a webhook, which a read then leaves out,
+    is kept and read for again, so it is announced once when the read after
+    gives it. A second read that leaves it out too is believed."""
+    def watching():
+        watcher = quiet_watcher(Options())
+        watcher.relay = object()
+        heard_by(watcher, "issue_comment", webhook_for(
+            issue={"number": 1}, action="created", comment=gh_comment(5)))
+        return watcher
+
+    def read(watcher, comments):
+        said, wanted, _ = read_by(watcher, issue_comments=comments)
+        return said, wanted, sorted(watcher.known["issue_comments"])
+
+    caught_up = watching()
+    given = {"5": prwatch.comment_item(gh_comment(5))}
+    caught = [read(caught_up, {}), read(caught_up, given)]
+    left_out = watching()
+    lost = [read(left_out, {}), read(left_out, {})]
+    problems = []
+    if caught != [("", ["issue_comments"], ["5"]), ("", [], ["5"])]:
+        problems.append(f"a read that caught up was taken as {caught}")
+    if lost != [("", ["issue_comments"], ["5"]), ("", [], [])]:
+        problems.append(f"two reads that left it out were taken as {lost}")
+    # A check held that a webhook moves on is not one announced: run again,
+    # it is replaced by a new check, and a read that gives only the new one
+    # is believed at once.
+    rerun = quiet_watcher(Options())
+    rerun.relay = object()
+    rerun.known["checks"]["9"] = prwatch.check_item(
+        gh_check(status="in_progress", conclusion=None))
+    heard_by(rerun, "check_run", webhook_for(check_run=gh_check()))
+    heard_by(rerun, "check_run", webhook_for(check_run=gh_check(
+        cid=10, status="queued", conclusion=None)))
+    _, rerun_wanted, _ = read_by(rerun, checks={
+        "Test": rerun.known["checks"]["Test"],
+        "10": prwatch.check_item(gh_check(cid=10, status="queued",
+                                          conclusion=None))})
+    if rerun_wanted or sorted(rerun.known["checks"]) != ["10", "Test"]:
+        problems.append(f"a read after a check was run again wanted "
+                        f"{rerun_wanted} and held "
+                        f"{sorted(rerun.known['checks'])}")
+    return report("a comment a webhook announced is held to a second read",
+                  problems, "")
+
+
+@case
+def what_is_held_of_a_head_goes_with_it():
+    """The checks, runs and statuses of the head commit are held only to
+    what was heard of that commit.
+
+    A commit status a read went back on before a push is held again on the
+    new head, since its context names a status there too, whether the push
+    was heard of from a webhook or found by a read. A status a
+    webhook announced for the new head before any read of its statuses is
+    read for again when a read leaves it out, and a check announced on the
+    old head is not looked for on the new one. A read that finds a new head
+    takes that commit's statuses as they are, whatever was held of the old
+    one. And a read of the pull request that lags behind a push its webhook
+    announced reads the statuses of the old head, which are read again
+    rather than taken for those of the new one.
+    """
+    old, new = "a" * 40, "b" * 40
+
+    def status(state, hour):
+        return {"ci": {"state": state, "url": "u",
+                       "updated": f"2026-09-20T{hour}:00:00Z"}}
+
+    def at(head, hour):
+        return {**pull(head=head), "updated_at": f"2026-09-20T{hour}:00:00Z"}
+
+    def watching():
+        watcher = quiet_watcher(Options())
+        watcher.relay = object()
+        watcher.known["pull"] = at(old, 10)
+        watcher.known["statuses"] = status("success", 11)
+        watcher.known["checks"] = check_run("Test", status="in_progress",
+                                            conclusion=None)
+        return watcher
+
+    def push(watcher):
+        return heard_by(watcher, "pull_request", webhook_for(
+            action="synchronize", pull_request=at(new, 12)))[0]
+
+    pushed = watching()
+    read_by(pushed, statuses=status("pending", 10))
+    retarget = push(pushed)
+    heard_by(pushed, "status", webhook_for(
+        sha=new, context="ext", state="failure", target_url="u",
+        updated_at="2026-09-20T12:00:00Z"))
+    _, missed, _ = read_by(pushed, statuses=status("pending", 12))
+    _, lagged, _ = read_by(pushed, statuses={
+        **status("pending", 11),
+        "ext": {"state": "failure", "url": "u",
+                "updated": "2026-09-20T12:00:00Z"}})
+    held = pushed.known["statuses"]["ci"]["updated"][11:13]
+    # A check announced on the old head is not looked for on the new one.
+    announced = watching()
+    heard_by(announced, "check_run", webhook_for(check_run=gh_check(
+        cid=10, status="queued", conclusion=None)))
+    push(announced)
+    _, unlooked, _ = read_by(announced, checks={}, runs={}, statuses={})
+    found = watching()
+    _, found_wanted, _ = read_by(found, pull=at(new, 12),
+                                 statuses=status("pending", 10))
+    found_held = found.known["statuses"]
+    # So does a read that finds the new head after a read went back on a
+    # status of the old one.
+    refound = watching()
+    read_by(refound, statuses=status("pending", 10))
+    read_by(refound, pull=at(new, 12), statuses=status("success", 12))
+    _, refound_wanted, _ = read_by(refound, statuses=status("pending", 11))
+    refound_held = refound.known["statuses"]["ci"]["updated"][11:13]
+    behind = watching()
+    push(behind)
+    _, behind_wanted, snap = read_by(behind, pull=at(old, 11),
+                                     statuses=status("success", 11))
+    problems = []
+    if "RETARGET" not in retarget or "1 check still in flight" not in retarget:
+        problems.append(f"the push said {retarget.strip()!r}")
+    if (missed, lagged, held) != (["statuses"], ["statuses"], "12"):
+        problems.append(f"on the new head, a read that left out a status "
+                        f"announced wanted {missed}, and one that went back "
+                        f"on a status wanted {lagged} and held it from "
+                        f"{held}:00")
+    if unlooked:
+        problems.append(f"on the new head, a check announced on the old one "
+                        f"was read for again: {unlooked}")
+    if (refound_wanted, refound_held) != (["statuses"], "12"):
+        problems.append(f"after a read that found a new head, one that went "
+                        f"back on a status wanted {refound_wanted} and held "
+                        f"it from {refound_held}:00")
+    if found_wanted != [] or found_held != status("pending", 10):
+        problems.append(f"a read that found a new head wanted {found_wanted} "
+                        f"and held {found_held}")
+    if snap.pull["head"]["sha"] != new or behind_wanted != ["pull",
+                                                            "statuses"] \
+            or behind.known["statuses"] is not None:
+        problems.append(f"a read that lagged behind a push held "
+                        f"{snap.pull['head']['sha'][:1]} and "
+                        f"{behind.known['statuses']}, and wanted "
+                        f"{behind_wanted}")
+    return report("what is held of a head goes with it", problems, "")
+
+
+@case
+def a_deleted_comment_stays_deleted_but_other_webhooks_go_with_the_relay():
+    """A read that agrees a comment was deleted leaves it deleted, so a late
+    edit does not bring it back. When the relay is lost, the polls after it
+    are believed as they stand, so nothing else a webhook said is held
+    against them, but the deletion still holds."""
+    class Lost:
+        address = "r:1"
+
+        def next(self, until):
+            raise prwatch.RelayLost("the webhook relay at r:1 closed the "
+                                    "connection")
+
+        def close(self):
+            pass
+
+    def comment(action, hour):
+        return heard_by(watcher, "issue_comment", webhook_for(
+            issue={"number": 1}, action=action,
+            comment=gh_comment(updated=f"2026-09-20T{hour}:00:00Z",
+                               body=f"at {hour}")))[0]
+
+    with tempfile.TemporaryDirectory() as directory:
+        watcher = quiet_watcher(Options(
+            state=str(Path(directory) / "state.json")))
+        watcher.relay = Lost()
+        watcher.known["issue_comments"] = {"1": prwatch.comment_item(
+            gh_comment())}
+        watcher.known["threads"] = thread()
+        comment("deleted", 11)
+        _, agreed, _ = read_by(watcher, issue_comments={})
+        after_read = comment("edited", 12)
+        heard_by(watcher, "pull_request_review_thread", webhook_for(
+            pull_request={"number": 1}, action="resolved",
+            thread={"node_id": "t1"}))
+        before_loss = held_to(watcher)
+        watcher.poll = lambda facets=prwatch.Snapshot.FACETS: \
+            prwatch.Snapshot()
+        with redirect_stdout(io.StringIO()):
+            watcher.step(True)
+        after_loss = held_to(watcher)
+        late = comment("edited", 13)
+    problems = []
+    if agreed or after_read or "1" in watcher.known["issue_comments"]:
+        problems.append(f"a read that agreed wanted {agreed}, and a late "
+                        f"edit said {after_read.strip()!r}")
+    if before_loss != [("issue_comments", "1"), ("threads", "t1")] or \
+            after_loss != [("issue_comments", "1")] or late:
+        problems.append(f"the relay lost, what was heard went from "
+                        f"{before_loss} to {after_loss}, and a late edit "
+                        f"said {late.strip()!r}")
+    return report("a deleted comment stays deleted, and other webhooks go "
+                  "with the relay", problems, "")
 
 
 @case
@@ -4881,13 +5111,13 @@ def a_run_on_main_is_read_for_while_it_may_count():
         said, asked = heard_by(watching, event, payload)
         if said or asked != reads:
             problems.append(f"{name} said {said.strip()!r} and read {asked}")
-    held = cases[0][1].announced
-    if held != {("base_runs", "2"): {"status": "completed",
-                                     "conclusion": "success", "attempt": 1}}:
+    held = cases[0][1].heard["base_runs"]
+    if held != {"2": {"status": "completed", "conclusion": "success",
+                      "attempt": 1}}:
         problems.append(f"a run held finishing was kept as {held}")
-    if unstarted.announced != {("base_runs", "suite 77"): {}}:
+    if unstarted.heard["base_runs"] != {"suite 77": {}}:
         problems.append(f"a run GitHub could not start was kept as "
-                        f"{unstarted.announced}")
+                        f"{unstarted.heard['base_runs']}")
     merged, opened = watcher(), watcher(merged=False)
     if merged.readable() != ("pull", "issue_comments", "review_comments",
                              "reviews", "threads", "base_runs") or \
