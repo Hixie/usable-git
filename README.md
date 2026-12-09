@@ -273,7 +273,11 @@ git config --global rerere.enabled true
   that is deployed next. FILE is the name of the workflow's file, such
   as `dashboard-image.yml`. The verdict then comes when that run ends,
   without waiting for the rest of that branch's CI, and names the run
-  with its link. `--verbose` does not do this job: it prints a line when
+  with its link. A run counts whether a push, the workflow's schedule or
+  somebody starting it by hand started it, so with `--landed-grace` set
+  longer than the time between a scheduled workflow's runs, this also
+  wakes the agent when the first scheduled run that tests a merged
+  change ends. `--verbose` does not do this job: it prints a line when
   any run finishes, but only a line that calls for a response ends
   `--once`.
 

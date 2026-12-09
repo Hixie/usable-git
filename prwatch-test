@@ -55,7 +55,8 @@ class Options:
                         detail=True, fresh=True, state=None, exit_code=False,
                         require_review=None, excerpt=300,
                         for_seconds=None, github_webhook_relay=None,
-                        landed=False, landed_workflow=None)
+                        landed=False, landed_workflow=None,
+                        landed_grace=None)
         defaults.update(overrides)
         self.__dict__.update(defaults)
 
@@ -444,6 +445,27 @@ def no_ci_settles_only_after_the_grace_period():
     good = settled and verdict == "NO-CI"
     print("ok   a commit that never gets a check settles as NO-CI" if good
           else f"FAIL no ci: {settled} / {verdict} / {reason}")
+    return good
+
+
+@case
+def the_grace_after_a_merge_leaves_the_head_alone():
+    """--landed-grace sets only the wait for a run after the merge, so a
+    head commit with no check before the merge is NO-CI after --no-ci-grace
+    however long --landed-grace is, and is not before it."""
+    said = []
+    for grace in (0, 900):
+        _, watcher, _ = check(
+            "no CI",
+            {"pull": pull(), "checks": {}, "runs": {}, "statuses": {},
+             "issue_comments": {}, "review_comments": {}, "reviews": {},
+             "threads": {}},
+            {"pull": pull()}, Options(no_ci_grace=grace, landed_grace=21600,
+                                      landed_workflow="tests.yml"))
+        said.append(watcher.is_settled()[0])
+    good = said == [True, False]
+    print("ok   the grace after a merge leaves the head alone" if good
+          else f"FAIL with --landed-grace, the head settled as {said}")
     return good
 
 
@@ -3186,10 +3208,18 @@ def flow_run(rid, name, status="completed", conclusion="success"):
             "created_at": f"1970-01-01T00:{16 + rid:02d}:00Z"}
 
 
+def started(path, run):
+    """Whether the list of runs at `path` holds `run` by what started it, as
+    GitHub filters a list by the event it names."""
+    event = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get(
+        "event")
+    return event is None or run["event"] in event
+
+
 class Flows(Merged):
-    """Merged, whose runs on main are listed by when they were created,
-    where a run that failed failed in its job "unit", and no run on main
-    came before the merge."""
+    """Merged, whose runs on main are listed by when they were created and
+    by what started them, where a run that failed failed in its job "unit",
+    and no run on main came before the merge."""
 
     def get(self, path, params=None):
         if "/actions/workflows/" in path:
@@ -3202,7 +3232,8 @@ class Flows(Merged):
             self.asked.append(path)
             until = path.partition("..")[2]
             return [given for given in self.runs
-                    if not until or given["created_at"] <= until]
+                    if (not until or given["created_at"] <= until) and
+                    started(path, given)]
         if not path.endswith("/jobs"):
             return super().paged(path, key, per_page)
         self.asked.append(path)
@@ -3372,12 +3403,12 @@ def a_workflow_is_named_by_its_file():
                         "its path or the name it shows, which two "
                         "workflows can share"] * 4 and \
         said["docs.yml"][1] == "NO-CI" and "VERDICT  NO-CI — docs.yml did " \
-        "not run for a push to main" in said["docs.yml"][0] and \
+        "not run on main" in said["docs.yml"][0] and \
         said["dashboard.yml"][1] == "PENDING" and \
         "PENDING  no run of dashboard.yml on main is on a commit that " \
         "contains mmmmmmmmm yet" in said["dashboard.yml"][0] and \
         said["tests.yaml"][1] == "NO-CI" and \
-        "VERDICT  NO-CI — tests.yaml did not run for a push to main that " \
+        "VERDICT  NO-CI — tests.yaml did not run on main on a commit that " \
         "contains mmmmmmmmm in " in said["tests.yaml"][0] and \
         nightly_said[1] == "LANDED" and \
         "decided on main at mmmmmmmmm: Tests (success)  u3" in \
@@ -3385,6 +3416,239 @@ def a_workflow_is_named_by_its_file():
     print("ok   a workflow is named by its file" if good
           else f"FAIL naming workflows gave {said}, and refused "
                f"{refusals}")
+    return good
+
+
+OLD = "o" * 40
+
+
+def selection_run(rid, event, sha=MERGE, status="completed",
+                  conclusion="success"):
+    """A run on main of test-selection.yml that `event` started."""
+    run = flow_run(rid, "Tests", status, conclusion)
+    run.update(name="Test selection", workflow_id=4, event=event,
+               head_sha=sha, path=".github/workflows/test-selection.yml")
+    return run
+
+
+class Scheduled(Flows):
+    """Flows, where the pull request was merged at the epoch, longer than
+    the default --landed-grace before a Clock starts, and OLD is a commit
+    from before the merge."""
+
+    def get(self, path, params=None):
+        if path.endswith(f"/compare/{MERGE}...{OLD}?per_page=1"):
+            self.asked.append(path)
+            return {"status": "behind"}
+        answer = super().get(path, params)
+        return {**answer, "merged_at": "1970-01-01T00:00:00Z"} \
+            if "merged_at" in answer else answer
+
+
+@case
+def a_scheduled_run_decides_a_workflow():
+    """A watch naming a workflow that runs on a schedule, given a
+    --landed-grace longer than the time between its runs, waits for the
+    first scheduled run behind the merge, however long after the merge the
+    default grace would have ended. A run on a commit from before the merge
+    does not count, and neither does a run of another workflow. The first
+    scheduled run on a commit that contains the merge gives LANDED, naming
+    the run with its link. The runs on main are listed for each event whose
+    runs count, so that runs that do not count take up none of a list. With
+    the default grace, the NO-CI verdict says to give a longer one, and
+    with a short --landed-grace given, it does not. --landed-grace is
+    --no-ci-grace when it is not given."""
+    tests = flow_run(1, "Tests")
+    stale = selection_run(2, "schedule", OLD, conclusion="failure")
+    going = selection_run(3, "schedule", status="in_progress",
+                          conclusion=None)
+    passed = selection_run(3, "schedule")
+    problems = []
+    with tempfile.TemporaryDirectory() as directory:
+        state = str(Path(directory) / "state.json")
+        said = [watch_flows(state, runs, Scheduled, verbose=False,
+                            landed_grace=21600,
+                            landed_workflow="test-selection.yml")
+                for runs in ([tests], [tests, stale], [tests, stale, going],
+                             [tests, stale, passed])]
+        brief = watch_flows(str(Path(directory) / "brief.json"),
+                            [tests, stale], Scheduled, verbose=False,
+                            landed_workflow="test-selection.yml")
+        given = watch_flows(str(Path(directory) / "given.json"),
+                            [tests, stale], Scheduled, verbose=False,
+                            landed_grace=600,
+                            landed_workflow="test-selection.yml")
+        inherited = watch_flows(str(Path(directory) / "inherited.json"),
+                                [tests, stale], Scheduled, verbose=False,
+                                no_ci_grace=21600,
+                                landed_workflow="test-selection.yml")
+    waits = [(output, verdict) for output, verdict, _ in said[:3]]
+    if waits + [inherited[:2]] != [("", None)] * 4:
+        problems.append(f"before the run it gave {waits}")
+    landed, verdict, _ = said[3]
+    if verdict != "LANDED" or tags(landed) != ["VERDICT"] or \
+            "decided on main at mmmmmmmmm: Test selection (success)  u3" \
+            not in landed or "u2" in landed or "Tests" in landed:
+        problems.append(f"after the run it gave {verdict}:\n{landed}")
+    listed = sorted({path.partition("&created")[0] for _, _, asked in said
+                     for path in asked if "/actions/runs?branch=" in path})
+    if listed != [f"repos/o/r/actions/runs?branch=main&event={event}"
+                  for event in ("push", "schedule", "workflow_dispatch")]:
+        problems.append(f"it listed the runs on main as {listed}")
+    if brief[1] != "NO-CI" or "VERDICT  NO-CI — test-selection.yml did " \
+            "not run on main on a commit that contains mmmmmmmmm in " \
+            not in brief[0] or "; for a workflow that runs on a schedule, " \
+            "give --landed-grace longer than the time between its runs" \
+            not in brief[0]:
+        problems.append(f"with the default grace it gave {brief[1]}:\n"
+                        f"{brief[0]}")
+    if given[1] != "NO-CI" or "--landed-grace longer" in given[0]:
+        problems.append(f"with --landed-grace 600 it gave {given[1]}:\n"
+                        f"{given[0]}")
+    return report("a scheduled run decides a workflow", problems, "")
+
+
+@case
+def a_run_started_by_hand_decides_a_workflow():
+    """A run of the workflow a watch names that somebody started by hand
+    counts as a scheduled one does, while a run on the branch that a pull
+    request or a comment started does not, since it can run other code
+    than the branch's."""
+    forked = selection_run(1, "pull_request", conclusion="failure")
+    commented = selection_run(2, "issue_comment", conclusion="failure")
+    by_hand = selection_run(3, "workflow_dispatch")
+    with tempfile.TemporaryDirectory() as directory:
+        output, verdict, _ = watch_flows(
+            str(Path(directory) / "state.json"), [forked, commented, by_hand],
+            Scheduled, verbose=False, landed_workflow="test-selection.yml")
+    good = verdict == "LANDED" and "decided on main at mmmmmmmmm: Test " \
+        "selection (success)  u3" in output and "u1" not in output and \
+        "u2" not in output
+    print("ok   a run started by hand decides a workflow" if good
+          else f"FAIL a run started by hand gave {verdict}:\n{output}")
+    return good
+
+
+@case
+def only_a_push_counts_without_a_workflow():
+    """--landed counts only the runs a push started, so a scheduled run on
+    a commit that contains the merge decides nothing, and with no other run
+    the verdict is NO-CI once --no-ci-grace is up."""
+    with tempfile.TemporaryDirectory() as directory:
+        output, verdict, _ = watch_flows(
+            str(Path(directory) / "state.json"),
+            [selection_run(1, "schedule")], verbose=False)
+    good = verdict == "NO-CI" and "VERDICT  NO-CI — no workflow ran for a " \
+        "push to main that contains mmmmmmmmm in " in output and \
+        "u1" not in output
+    print("ok   only a push counts without a workflow" if good
+          else f"FAIL a scheduled run without a workflow gave {verdict}:\n"
+               f"{output}")
+    return good
+
+
+@case
+def the_run_before_a_failure_is_one_that_counts():
+    """The run that says whether the branch was failing before the merge is
+    the last earlier run of the workflow that counts, so a failing run a
+    pull request started on a branch of the same name is passed over, and
+    a failing scheduled run, newer than a push run that passed, is not."""
+    said = []
+    for earlier in ("pull_request", "schedule"):
+
+        class Before(Scheduled):
+            def get(self, path, params=None):
+                if "/actions/workflows/4/runs" in path:
+                    self.asked.append(path)
+                    return {"workflow_runs": [
+                        run for run in (
+                            selection_run(2, earlier, OLD,
+                                          conclusion="failure"),
+                            selection_run(1, "push", OLD))
+                        if started(path, run)]}
+                return super().get(path, params)
+
+        with tempfile.TemporaryDirectory() as directory:
+            said.append(watch_flows(
+                str(Path(directory) / "state.json"),
+                [selection_run(3, "schedule", conclusion="failure")], Before,
+                verbose=False, landed_workflow="test-selection.yml")[:2])
+    already = "Test selection was failing on main before the merge as well"
+    good = [verdict for _, verdict in said] == ["RED", "RED"] and \
+        already not in said[0][0] and already in said[1][0]
+    print("ok   the run before a failure is one that counts" if good
+          else f"FAIL the run before a failure gave {said}")
+    return good
+
+
+@case
+def a_full_list_hides_what_is_older_than_it():
+    """A list of a hundred runs for one event may leave older runs out, so
+    a run of another event older than all of them does not count as the run
+    before a failure: a hundred cancelled push runs before the failed run
+    hide the failed scheduled run older than they are. Ninety-nine, a list
+    that is not full, do not."""
+    said = []
+    for count in (100, 99):
+        cancelled = [selection_run(1100 - rid, "push", OLD,
+                                   conclusion="cancelled")
+                     for rid in range(count)]
+        older = selection_run(5, "schedule", OLD, conclusion="failure")
+
+        class Crowded(Scheduled):
+            def get(self, path, params=None):
+                if "/actions/workflows/4/runs" in path:
+                    self.asked.append(path)
+                    return {"workflow_runs": [
+                        run for run in cancelled + [older]
+                        if started(path, run)]}
+                return super().get(path, params)
+
+        with tempfile.TemporaryDirectory() as directory:
+            said.append(watch_flows(
+                str(Path(directory) / "state.json"),
+                [selection_run(2000, "schedule", conclusion="failure")],
+                Crowded, verbose=False,
+                landed_workflow="test-selection.yml")[:2])
+    already = "failing on main before the merge"
+    (output, verdict), (found, also) = said
+    good = verdict == also == "RED" and already not in output and \
+        "u2000" in output and already in found
+    print("ok   a full list hides what is older than it" if good
+          else f"FAIL a full list gave {verdict}:\n{output}")
+    return good
+
+
+@case
+def a_webhook_about_a_scheduled_run_is_read_for_by_its_workflow():
+    """With --landed-workflow, a webhook about a run on main of the
+    workflow it names is read for when a push, its schedule or somebody
+    starting it by hand started the run. With --landed, only one a push
+    started is. A run that does not count asks for no read at all, even on
+    the commit the pull request's head was."""
+
+    def heard(workflow, event):
+        watcher = quiet_watcher(Options(landed=workflow is None,
+                                        landed_workflow=workflow))
+        watcher.known["pull"] = pull(state="closed", merged=True)
+        watcher.known["base_runs"] = {}
+        # On the pull request's head commit, as a merge that took that
+        # commit as it was would leave it.
+        run = {**gh_base_run(99, "a" * 40, event=event, workflow=4),
+               "path": ".github/workflows/test-selection.yml"}
+        return watcher.hear("workflow_run", {
+            "repository": {"id": 7}, "workflow_run": run})
+
+    said = {workflow: [heard(workflow, event) for event in
+                       ("push", "schedule", "workflow_dispatch",
+                        "pull_request", "issue_comment")]
+            for workflow in (None, "test-selection.yml")}
+    read, none = {"base_runs"}, set()
+    good = said == {None: [read, none, none, none, none],
+                    "test-selection.yml": [read, read, read, none, none]}
+    print("ok   a webhook about a scheduled run is read for by its workflow"
+          if good else f"FAIL webhooks about runs on main asked for a read: "
+                       f"{said}")
     return good
 
 
@@ -3711,7 +3975,10 @@ def the_ways_a_run_ends_exclude_each_other():
 
 @case
 def a_wait_that_shrinks_is_refused():
-    """The options that widen the wait cannot be set to narrow it instead."""
+    """The options that widen the wait cannot be set to narrow it instead,
+    and --landed-grace, which sets the wait after a merge, needs --landed
+    or --landed-workflow. A watch given those gets past the checks, to be
+    refused for its target."""
     problems = []
     for argv, wanted in [(["--stall-growth", "0.5"], "--stall-growth"),
                          (["--stall-growth", "-1"], "--stall-growth"),
@@ -3720,7 +3987,14 @@ def a_wait_that_shrinks_is_refused():
                          (["--interval-growth", "0.5"], "--interval-growth"),
                          (["--interval", "0"], "--interval"),
                          (["--interval", "60", "--interval-max", "30"],
-                          "--interval-max")]:
+                          "--interval-max"),
+                         (["--landed", "--landed-grace", "-1"],
+                          "--landed-grace"),
+                         (["--landed-grace", "60"], "--landed-grace"),
+                         (["--landed", "--landed-grace", "60"],
+                          "'not-a-pull-request'"),
+                         (["--landed-workflow", "t.yml", "--landed-grace",
+                           "60"], "'not-a-pull-request'")]:
         try:
             # The target is deliberately unreadable, so that a run which gets
             # past the check stops before it reaches the network.
@@ -5548,6 +5822,57 @@ def a_relayed_watch_wakes_for_the_end_of_the_wait_on_main():
         and polls == [0, (1000, {"base_runs"})]
     print("ok   a relayed watch wakes for the end of the wait on main"
           if good else f"FAIL a relayed wait on main read {polls}:\n{output}")
+    return good
+
+
+@case
+def a_relayed_watch_waits_on_main_for_a_scheduled_run():
+    """A relayed watch naming a workflow that runs on a schedule, given a
+    long --landed-grace, reads main again only when it hears of a scheduled
+    run of that workflow, which makes the verdict LANDED."""
+    merged = {**pull(state="closed", merged=True,
+                     merged_at="1970-01-01T00:16:40Z"),
+              "updated_at": "2026-09-20T12:00:00Z"}
+    scheduled = {**gh_base_run(5, event="schedule", workflow=4),
+                 "name": "Test selection",
+                 "path": ".github/workflows/test-selection.yml"}
+    held = base_run("5", name="Test selection", workflow=4)
+    held["5"]["event"] = "schedule"
+    output, polls, _ = relayed(
+        lambda now: {} if now < 1000 else
+        {"state": "closed", "merged": True,
+         "base_runs": held if now >= 9000 else {}},
+        [(1000, ("pull_request", webhook_for(action="closed",
+                                             pull_request=merged))),
+         (9000, ("workflow_run", webhook_for(workflow_run=scheduled)))],
+        horizon=10000, landed_workflow="test-selection.yml",
+        landed_grace=21600)
+    good = "NO-CI" not in output and "VERDICT  LANDED" in output and \
+        polls == [0, (1000, {"base_runs"}), (9000, {"base_runs"})]
+    print("ok   a relayed watch waits on main for a scheduled run" if good
+          else f"FAIL a relayed wait for a scheduled run read {polls}:\n"
+               f"{output}")
+    return good
+
+
+@case
+def a_relayed_watch_wakes_at_the_end_of_the_grace_after_a_merge():
+    """A relayed watch that hears of no run on main gives NO-CI when
+    --landed-grace after the merge is up, rather than at its next STALL."""
+    merged = {**pull(state="closed", merged=True,
+                     merged_at="1970-01-01T00:16:40Z"),
+              "updated_at": "2026-09-20T12:00:00Z"}
+    output, polls, _ = relayed(
+        lambda now: {"state": "closed", "merged": True, "base_runs": {}}
+        if now >= 1000 else {},
+        [(1000, ("pull_request", webhook_for(action="closed",
+                                             pull_request=merged)))],
+        horizon=3100, landed=True, landed_grace=2000)
+    good = "VERDICT  NO-CI — no workflow ran for a push to main that " \
+        "contains mmmmmmmmm in 33m" in output
+    print("ok   a relayed watch wakes at the end of the grace after a merge"
+          if good else f"FAIL a relayed wait with --landed-grace read "
+                       f"{polls}:\n{output}")
     return good
 
 

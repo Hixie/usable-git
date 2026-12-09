@@ -146,7 +146,9 @@ VERDICTS
   CLOSED     it was closed without merging
   NO-CI      no check ever appeared for the head commit; with --landed and
              a merged pull request, no workflow ran for a push to the branch
-             it merged into that contains the merge
+             it merged into that contains the merge, or with
+             --landed-workflow, that workflow did not run on a commit of
+             that branch that contains the merge
   PENDING    --status ended before it settled, or --once ended at an event
              before it settled, which prints no verdict but is the one
              --exit-code goes by
@@ -366,8 +368,8 @@ AFTER THE MERGE
   decides is the first one started that was not cancelled. Each cancelled
   run before it is reported with a CANCEL line, and is not a test result.
   A run started after the one that decides is not reported. When every
-  run of a workflow so far was cancelled, the watch waits for the next
-  push to start another.
+  run of a workflow so far was cancelled, the watch waits for another to
+  start.
 
   The verdict is LANDED when the run that decides each workflow passed or
   was skipped, and RED when one of them failed. A LANDED verdict names each
@@ -377,8 +379,9 @@ AFTER THE MERGE
   each failed job again, each with its link. Somebody may run the failed run
   again, so with --once a RED verdict is not the end of the watch: the next
   --once run waits for news, such as a job of the new attempt failing. When
-  no workflow has run on a commit that contains the merge --no-ci-grace
-  after the merge, the verdict is NO-CI.
+  no workflow has run on a commit that contains the merge --landed-grace
+  after the merge, the verdict is NO-CI. --landed-grace is --no-ci-grace
+  unless it is given.
 
   A merge onto a branch that is already failing fails whatever it holds,
   and the branch is then fixed by a later push rather than by running the
@@ -401,18 +404,30 @@ AFTER THE MERGE
   in .yml or .yaml. A run counts when its workflow is in FILE, so a workflow
   the pull request adds can be named, and a FILE that no run is in is taken
   for a workflow that has not run, so a FILE that is misspelt ends in NO-CI.
-  Everything above holds for that one workflow, including that only the runs
-  a push to the branch started count, and the runs of every other workflow
-  are passed over and not reported. So the first commit that counts is the
-  first one that contains the merge and that the workflow ran for. Use it to
-  be woken when one workflow's run behind the merge ends, without waiting
-  for the rest of the branch's CI: with --once, the verdict is printed, and
-  the watch ends, as soon as that run has ended and the picture has held
-  still. A watch given --landed-workflow FILE keeps a state file of its own,
-  apart from the one a watch naming another workflow, or none, keeps, since
-  what is news, and the verdict, depend on which runs count. A --state file
-  kept for a watch naming another workflow, or none, is refused, since the
-  two watches would each undo the other's record.
+  Everything above holds for that one workflow, but for which runs count: a
+  run on the branch counts when a push, the workflow's schedule, or somebody
+  starting it by hand started it. Those run the workflow as the branch has
+  it at the commit the run names, while a run on the branch that a pull
+  request, a comment or another workflow's run started can run other code,
+  and does not count. A workflow can choose its jobs, or take inputs, by
+  what started it, so a scheduled run, or one started by hand, may not test
+  what a push run does. The runs of every other workflow are passed over and
+  not reported. So the first commit that counts is the first one that
+  contains the merge and that the workflow ran on.
+
+  Use --landed-workflow to be woken when one workflow's run behind the merge
+  ends, without waiting for the rest of the branch's CI: with --once, the
+  verdict is printed, and the watch ends, as soon as that run has ended and
+  the picture has held still. For a workflow that runs on a schedule, such
+  as every four hours, the first run behind the merge can come hours after
+  it, so give --landed-grace longer than the time between its runs, such as
+  21600 for six hours; the NO-CI verdict for a workflow named this way says
+  so when --landed-grace was not given. A watch given --landed-workflow FILE
+  keeps a state file of its own, apart from the one a watch naming another
+  workflow, or none, keeps, since what is news, and the verdict, depend on
+  which runs count. A --state file kept for a watch naming another workflow,
+  or none, is refused, since the two watches would each undo the other's
+  record.
 
   Once the merge is seen, the checks, runs and statuses of the pull
   request's head commit decide nothing, and are not read again. Once the
@@ -1446,6 +1461,23 @@ def named(run, name):
     return run["path"].partition("@")[0].rpartition("/")[2] == name
 
 
+def starters(workflow):
+    """The events whose runs on a branch count for --landed: a push, and
+    with `workflow`, also the workflow's schedule and somebody starting it
+    by hand. Each runs the branch's own code, at the commit the run
+    names."""
+    return ("push",) if workflow is None else \
+        ("push", "schedule", "workflow_dispatch")
+
+
+def counts(run, workflow):
+    """Whether `run`, listed for a branch, counts for --landed: one that
+    one of starters() started, of the workflow in the file `workflow` when
+    that is given; see named()."""
+    return run.get("event") in starters(workflow) and \
+        (workflow is None or named(run, workflow))
+
+
 def check_item(run):
     return {"name": run["name"], "status": run["status"],
             "conclusion": run.get("conclusion"), "url": run.get("html_url"),
@@ -1614,12 +1646,19 @@ def read_snapshot(gh, owner, repo, number, head=None, runs=None,
     return snap
 
 
+# The most runs GitHub gives in one page of a list of workflow runs.
+PAGE = 100
+
+
 def read_base_runs(gh, base, pull, contains, held=None, workflow=None):
     """The workflow runs that say whether the branch a pull request merged
     into is green behind the merge; see landing_runs().
 
     Only the runs of the workflow in the file `workflow` are taken, when
-    it is given; see named().
+    it is given, and which runs count by what started them is said by
+    starters(). Runs are listed for each of those events in turn, since
+    GitHub filters a list by one event at most, and the runs of the others
+    would crowd the runs that count out of a list.
 
     Runs are listed from ten minutes before the merge, since a run and the
     merge are stamped by different parts of GitHub. Once every run that
@@ -1649,21 +1688,29 @@ def read_base_runs(gh, base, pull, contains, held=None, workflow=None):
     held = held or {}
 
     def workflow_runs(run, query):
-        return gh.get(f"{base}/actions/workflows/{run['workflow']}/runs"
-                      f"?branch={branch}&event=push&{query}"
-                      "&per_page=100")["workflow_runs"]
+        """The newest hundred runs of `run`'s workflow that `query` picks,
+        newest first, in one list for each event in starters()."""
+        return [gh.get(f"{base}/actions/workflows/{run['workflow']}/runs"
+                       f"?branch={branch}&event={event}&{query}"
+                       f"&per_page={PAGE}")["workflow_runs"]
+                for event in starters(workflow)]
 
     def before(rid, run):
-        """How the last run of `run`'s workflow before it that a push
-        started, and that was neither cancelled nor skipped, ended: a
-        verdict(), or "none" when the hundred runs listed up to it hold no
-        such run."""
+        """How the last run of `run`'s workflow before it that counts, and
+        that was neither cancelled nor skipped, ended: a verdict(), or
+        "none" when the runs listed up to it hold no such run. A list of a
+        hundred may leave out runs older than its oldest, so the runs of
+        other lists older than that are passed over too."""
         said = held.get(rid, {}).get("before")
         if said not in (None, "pending"):
             return said
+        lists = workflow_runs(run, f"created=%3C%3D{run['created']}")
+        floor = max((min(other["id"] for other in runs) for runs in lists
+                     if len(runs) == PAGE), default=0)
         return next((verdict(other["conclusion"]) for other in
-                     workflow_runs(run, f"created=%3C%3D{run['created']}")
-                     if other["id"] < int(rid) and
+                     sorted((other for runs in lists for other in runs),
+                            key=lambda other: -other["id"])
+                     if floor <= other["id"] < int(rid) and
                      verdict(other["conclusion"]) not in ("cancelled",
                                                           "skipped")),
                     "none")
@@ -1673,7 +1720,7 @@ def read_base_runs(gh, base, pull, contains, held=None, workflow=None):
 
         def take(run):
             sha = run["head_sha"]
-            if workflow is not None and not named(run, workflow):
+            if not counts(run, workflow):
                 return
             if sha not in contains:
                 compared = gh.get(f"{base}/compare/{merge}...{sha}"
@@ -1683,9 +1730,11 @@ def read_base_runs(gh, base, pull, contains, held=None, workflow=None):
                 runs[str(run["id"])] = base_run_item(run)
 
         window = f"{since}..{until}" if until else f"%3E%3D{since}"
-        for run in gh.paged(f"{base}/actions/runs?branch={branch}&event=push"
-                            f"&created={window}", key="workflow_runs"):
-            take(run)
+        for event in starters(workflow):
+            for run in gh.paged(f"{base}/actions/runs?branch={branch}"
+                                f"&event={event}&created={window}",
+                                key="workflow_runs"):
+                take(run)
         first = landing_runs(runs)
         for rid, run in first.items():
             # The runs not cancelled are the ones that decide.
@@ -1694,9 +1743,10 @@ def read_base_runs(gh, base, pull, contains, held=None, workflow=None):
         already = inherited(first)
         for run in deciding_runs(first).values():
             if run["workflow"] in already:
-                for later in workflow_runs(run, "status=success&created="
-                                           f"%3E%3D{run['created']}"):
-                    take(later)
+                for passed in workflow_runs(run, "status=success&created="
+                                            f"%3E%3D{run['created']}"):
+                    for later in passed:
+                        take(later)
         return landing_runs(runs, already)
 
     until = None
@@ -1723,7 +1773,7 @@ def read_base_runs(gh, base, pull, contains, held=None, workflow=None):
 def landing_runs(runs, already=frozenset()):
     """The runs, of `runs`, that say how CI ended for a merged change.
 
-    `runs` are the runs that pushes to a branch started on commits that
+    `runs` are the runs on a branch that count, by counts(), on commits that
     contain a merge. The workflows that count are the ones that ran for the
     first of those commits. For each, the runs are taken in the order they
     started, up to and including the first that was not cancelled. A
@@ -2128,6 +2178,8 @@ class Watcher:
         self.contains = {}              # commit -> whether it has the merge
         self.landed = options.landed or options.landed_workflow is not None
         self.workflow = options.landed_workflow  # the file it was given
+        self.landed_grace = options.no_ci_grace \
+            if options.landed_grace is None else options.landed_grace
         self.state_path = options.state and Path(options.state)
 
     def name(self, number):
@@ -2815,13 +2867,18 @@ class Watcher:
             return False, f"no reading of the workflow runs on {branch} yet"
         if not runs:
             waited = time.time() - merged_at(self.known["pull"])
-            if waited < self.options.no_ci_grace:
+            if waited < self.landed_grace:
                 return False, (f"no {self.runs_of()} on {branch} is on a "
                                f"commit that contains {merge[:9]} yet")
-            ran = "no workflow ran" if self.workflow is None \
-                else f"{self.workflow} did not run"
-            return True, (f"{ran} for a push to {branch} that contains "
-                          f"{merge[:9]} in {duration(waited)}")
+            if self.workflow is None:
+                return True, (f"no workflow ran for a push to {branch} that "
+                              f"contains {merge[:9]} in {duration(waited)}")
+            hint = "" if self.options.landed_grace is not None else \
+                ("; for a workflow that runs on a schedule, give "
+                 "--landed-grace longer than the time between its runs")
+            return True, (f"{self.workflow} did not run on {branch} on a "
+                          f"commit that contains {merge[:9]} in "
+                          f"{duration(waited)}{hint}")
         deciding = deciding_runs(runs)
         going = sorted(run["name"] for run in deciding.values()
                        if run["status"] != "completed" or
@@ -3490,7 +3547,7 @@ class Watcher:
         if not self.known.get("runs") and grace > now:
             times.append(grace)
         if self.landing() and self.known.get("base_runs") == {}:
-            grace = merged_at(self.known["pull"]) + self.options.no_ci_grace
+            grace = merged_at(self.known["pull"]) + self.landed_grace
             if grace > now:
                 times.append(grace)
         if self.ends_at is not None:
@@ -3627,9 +3684,9 @@ class Watcher:
         job = payload.get("workflow_job") or {}
         suite = payload.get("check_suite") or {}
         if self.watching_base():
-            if run.get("event") == "push" and \
-                    run.get("head_branch") == base.get("ref"):
-                return self.hear_base_run(run)
+            if run.get("head_branch") == base.get("ref"):
+                return self.hear_base_run(run) \
+                    if counts(run, self.workflow) else set()
             # Of the check suites on the branch, only that of a run GitHub
             # could not start stands for a run that sends no webhook. It
             # names no workflow and no event, so it is read for while any
@@ -3767,26 +3824,23 @@ class Watcher:
 
     def hear_base_run(self, run):
         """The facets to read for a webhook about a run on the branch the
-        pull request merged into.
+        pull request merged into, of a kind that counts; see counts().
 
         Only a read says whether the run's commit contains the merge, and
         only a read gives the jobs of a run that failed, so a run that may
-        count is read for rather than put in place. A run of a workflow
-        --landed-workflow does not name never counts. Otherwise, before any
-        run is held, that is any run. After, it is a run held, a run of a
-        workflow whose every held run was cancelled, a run that passed of a
-        workflow whose run that decides failed on a branch that was failing
-        before the merge as well, any run of a workflow whose run that
-        decides failed while the run before it was still going, since that
-        run ending is news, and a run on the commit the first run held is
-        on, whose workflows are the ones that count. What the webhook says
-        of a run held is read for, and the read held to it, unless it is
-        what the watch holds already.
+        count is read for rather than put in place. Before any run is held,
+        that is any run. After, it is a run held, a run of a workflow whose
+        every held run was cancelled, a run that passed of a workflow whose
+        run that decides failed on a branch that was failing before the
+        merge as well, any run of a workflow whose run that decides failed
+        while the run before it was still going, since that run ending is
+        news, and a run on the commit the first run held is on, whose
+        workflows are the ones that count. What the webhook says of a run
+        held is read for, and the read held to it, unless it is what the
+        watch holds already.
         """
         held = self.known.get("base_runs")
         key = str(run["id"])
-        if self.workflow is not None and not named(run, self.workflow):
-            return set()
         if not held:
             return {"base_runs"}
         if key in held:
@@ -4062,7 +4116,9 @@ def main(argv):
                              "the merge; see AFTER THE MERGE")
     parser.add_argument("--landed-workflow", metavar="FILE",
                         help="--landed, counting only the runs of the "
-                             "workflow in this file, such as tests.yml")
+                             "workflow in this file, such as tests.yml, "
+                             "including scheduled runs and runs started by "
+                             "hand")
     parser.add_argument("--for", dest="for_seconds", type=float,
                         metavar="SECONDS",
                         help="end the watch at the first wait that would run "
@@ -4115,6 +4171,10 @@ def main(argv):
                         metavar="SECONDS",
                         help="how long to wait for the first check before "
                              "concluding the commit has no CI (default 900)")
+    parser.add_argument("--landed-grace", type=float, metavar="SECONDS",
+                        help="with --landed, how long to wait after the merge "
+                             "for the first run that counts before "
+                             "concluding NO-CI (default --no-ci-grace)")
     parser.add_argument("--warn-after", type=int, default=3, metavar="N",
                         help="consecutive failed reads before saying so "
                              "(default 3)")
@@ -4156,6 +4216,14 @@ def main(argv):
                          "workflow's file, such as tests.yml, rather than "
                          "its path or the name it shows, which two "
                          "workflows can share")
+    if options.landed_grace is not None and not (
+            options.landed or options.landed_workflow is not None):
+        raise SystemExit("prwatch: --landed-grace is how long to wait after "
+                         "the merge, so it needs --landed or "
+                         "--landed-workflow")
+    if options.landed_grace is not None and options.landed_grace < 0:
+        raise SystemExit("prwatch: --landed-grace is how long to wait, so it "
+                         "cannot be negative")
     if options.stall_growth < 1:
         raise SystemExit("prwatch: --stall-growth is how much longer to wait "
                          "before each further STALL report, so it cannot be "
