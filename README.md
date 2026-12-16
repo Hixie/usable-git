@@ -210,19 +210,24 @@ git config --global rerere.enabled true
       same command again; the new run announces only what happened
       while you were away.
 
-      Under Claude Code, run `prwatch <pr> --expect HEAD --once --for
-      7000` as a background command with a timeout of 7200000 instead,
-      and run it again each time it exits.
+      Under Claude Code, run `prwatch <pr> --expect HEAD --once` as a
+      background command with a timeout of 2147483647 milliseconds
+      instead, and run it again each time it exits.
       It exits at the first line it prints, with the verdict when that
       line settles the pull request. Every line it prints calls for a
       response. No run prints an event that an earlier run of any kind
       printed, `--follow` included, and a verdict is printed again only
-      when it changes or the commit does. A background command runs for
-      two hours at most, so `--for` ends the watch a little before that
-      with a STOPPED line, rather than leaving the harness to kill it; a
-      monitor runs for half an hour at most. Once it reports MERGED,
-      CLOSED or LANDED, stop running it: it gives that verdict again
-      every time.
+      when it changes or the commit does. A background command has no
+      time limit in the desktop app, a terminal or an editor, but
+      quitting or restarting the desktop app ends it, and the session
+      is told so only when it is next resumed, so run it again then
+      too. In an unattended session, such as `claude -p`, CI or a cloud
+      session, a background command runs for two hours at most, so
+      there, or when unsure, add `--for 7000`, which ends the watch a
+      little before that with a STOPPED line, rather than leaving the
+      harness to kill it. The Monitor tool follows a command for half
+      an hour at most. Once it reports MERGED, CLOSED or LANDED, stop
+      running it: it gives that verdict again every time.
 
       It reports failing checks as they land, a merge or a close, a
       branch that stops merging cleanly, new comments (issue-level,

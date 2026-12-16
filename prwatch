@@ -251,10 +251,16 @@ RUNNING IT FROM AN AGENT
   A harness that follows a command for a limited time, or that says
   something only when a command exits, is better served by --once. Under
   Claude Code, the Monitor tool follows a command for half an hour at the
-  most. A background command runs for two hours at the most, and the
-  session hears from it when it exits. So under Claude Code, run `prwatch
-  <pr> --expect HEAD --once --for 7000` as a background command with a
-  timeout of 7200000 milliseconds, and run it again each time it exits.
+  most, and the session hears from a background command when it exits. So
+  under Claude Code, run `prwatch <pr> --expect HEAD --once` as a
+  background command with a timeout of 2147483647 milliseconds, which
+  Claude Code cuts to the longest it allows, and run it again each time it
+  exits. In the desktop app, a terminal or an editor, a background command
+  has no time limit, but quitting or restarting the desktop app ends it.
+  The session is told so only when it is next resumed; run it again then
+  too. In an unattended session, such as `claude -p`, an Agent SDK
+  program, CI or a cloud session, a background command runs for two hours
+  at the most, so there, or when unsure, add --for 7000 as well.
 
   --for SECONDS ends the watch at the first wait between polls that would
   run past that long, with a STOPPED line that says so. A poll already
