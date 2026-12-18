@@ -2,10 +2,10 @@
 
 # Check what logs does in the situations an everyday run does not reach: a
 # repository with no working tree, where git status fails, a run under zsh,
-# which gives some ordinary variable names a meaning of its own, and the branch
-# shapes a rebase treats specially. Each case builds real repositories and runs
-# the real logs script against them; the rebase cases compare what logs says
-# against what a real git rebase does.
+# which gives some ordinary variable names a meaning of its own, the branch
+# shapes a rebase treats specially, and how many commits a run shows. Each
+# case builds real repositories and runs the real logs script against them;
+# the rebase cases compare what logs says against what a real git rebase does.
 #
 # Run it with no arguments. It touches no network and no repository but its own.
 
@@ -452,6 +452,127 @@ test_a_deletion_beside_a_file_that_is_there() {
     return
   fi
   report ok "$title"
+}
+
+ME='Usable Git Test'
+OTHER='Someone Else'
+NOW=$(date +%s)
+NOW_DATE="$NOW +0000"
+DAYS_13_DATE="$((NOW - 13 * 24 * 60 * 60)) +0000"
+DAYS_15_DATE="$((NOW - 15 * 24 * 60 * 60)) +0000"
+OLD_DATE='1420167840 +0000'
+
+# A repository with the given name, holding empty commits given oldest first
+# as an author, a time, and a number of commits, as many times over as needed.
+make_history() {
+  local repo="$TEST_DIR/$1"
+  local i
+  shift
+
+  git init --quiet "$repo"
+  configure "$repo" "$ME" 'usable-git@example.com'
+  while [ "$#" -gt 0 ]; do
+    for ((i = 1; i <= $3; i++)); do
+      GIT_AUTHOR_NAME=$1 GIT_COMMITTER_NAME=$1 \
+        GIT_AUTHOR_DATE=$2 GIT_COMMITTER_DATE=$2 \
+        git -C "$repo" commit --quiet --allow-empty -m "$1 $i"
+    done
+    shift 3
+  done
+}
+
+# Runs logs in the given directory in a terminal of the given height and
+# width, leaving what it printed in LOGS_OUTPUT. Its standard input is not the
+# terminal. Returns 1 when there is no BSD script to make the terminal.
+run_logs_in_terminal() {
+  script -q /dev/null true </dev/null >/dev/null 2>&1 || return 1
+  # shellcheck disable=SC2016 # the inner shell expands its own arguments
+  LOGS_OUTPUT=$(script -q /dev/null sh -c \
+    'cd "$1" && stty rows "$2" cols "$3" && "$4" --color=never --date=iso </dev/null' \
+    sh "$1" "$2" "${3:-200}" "$SCRIPT_DIR/logs" </dev/null | tr -d '\r')
+}
+
+check_shown_count() {
+  local title=$1
+  local expected=$2
+  local got
+
+  got=$(logs_ids | wc -l | tr -d ' ')
+  if [ "$got" != "$expected" ]; then
+    report fail "$title" "rows: $got" "expected: $expected"
+    return
+  fi
+  report ok "$title"
+}
+
+test_a_distant_second_author_is_not_reached() {
+  make_history distant "$OTHER" "$OLD_DATE" 1 "$ME" "$OLD_DATE" 30 \
+    "$ME" "$NOW_DATE" 3
+  run_logs "$TEST_DIR/distant"
+  check_shown_count 'a second author far down the history is not reached' 10
+  run_logs "$TEST_DIR/distant" -n 40
+  check_shown_count 'a count given with -n is not limited' 34
+}
+
+test_two_weeks_of_commits_are_shown() {
+  make_history fortnight "$OTHER" "$OLD_DATE" 1 "$ME" "$OLD_DATE" 30 \
+    "$ME" "$NOW_DATE" 15
+  run_logs "$TEST_DIR/fortnight"
+  check_shown_count 'the commits from the last two weeks are shown' 15
+}
+
+# Past the first 10, the first commit older than two weeks ends them. Among
+# the first 10, an older commit does not.
+test_the_two_weeks_end_at_an_older_commit() {
+  make_history boundary "$OTHER" "$OLD_DATE" 1 "$ME" "$DAYS_13_DATE" 12 \
+    "$ME" "$DAYS_15_DATE" 1 "$ME" "$DAYS_13_DATE" 12
+  run_logs "$TEST_DIR/boundary"
+  check_shown_count 'the two weeks end at the first commit older than that' 12
+  make_history skewed "$OTHER" "$OLD_DATE" 1 "$ME" "$NOW_DATE" 14 \
+    "$ME" "$OLD_DATE" 1 "$ME" "$NOW_DATE" 5
+  run_logs "$TEST_DIR/skewed"
+  check_shown_count 'an older commit among the first 10 does not end them' 20
+}
+
+test_a_near_second_author_ends_the_list() {
+  make_history near "$ME" "$NOW_DATE" 13 "$OTHER" "$NOW_DATE" 1 \
+    "$ME" "$NOW_DATE" 11
+  run_logs "$TEST_DIR/near"
+  check_shown_count 'a second author within the two weeks ends the list' 12
+  run_logs "$TEST_DIR/near" --min-authors 3
+  check_shown_count 'a third author is looked for with --min-authors 3' 25
+  make_history busy "$ME" "$NOW_DATE" 20 "$OTHER" "$NOW_DATE" 1 \
+    "$ME" "$NOW_DATE" 5
+  run_logs "$TEST_DIR/busy"
+  check_shown_count 'a second author among the first 10 shows 10' 10
+}
+
+test_one_author() {
+  make_history one-recent "$ME" "$NOW_DATE" 20
+  run_logs "$TEST_DIR/one-recent"
+  check_shown_count 'one author with two weeks of commits shows them all' 20
+  make_history one-old "$ME" "$OLD_DATE" 20
+  run_logs "$TEST_DIR/one-old"
+  check_shown_count 'one author with only old commits shows 10' 10
+}
+
+test_half_the_terminal_is_shown() {
+  local title='half the terminal is shown'
+
+  make_history tall "$OTHER" "$OLD_DATE" 1 "$ME" "$OLD_DATE" 40
+  if ! run_logs_in_terminal "$TEST_DIR/tall" 60; then
+    printf 'skip %s (no BSD script to make a terminal)\n' "$title"
+    return
+  fi
+  check_shown_count "$title" 30
+  run_logs_in_terminal "$TEST_DIR/tall" 12
+  check_shown_count 'a short terminal still shows 10' 10
+  run_logs_in_terminal "$TEST_DIR/tall" 0 0
+  check_shown_count 'a terminal of unknown size counts as 24 rows' 12
+  make_history tall-near "$ME" "$OLD_DATE" 20 "$OTHER" "$OLD_DATE" 1 \
+    "$ME" "$OLD_DATE" 11
+  run_logs_in_terminal "$TEST_DIR/tall-near" 60
+  check_shown_count 'a second author within half the terminal ends the list' 12
 }
 
 short_hashes() {
@@ -1004,6 +1125,12 @@ test_bare_repository_lists_commits
 test_the_git_directory_lists_commits
 test_a_working_tree_still_gets_a_workspace_row
 test_zsh_prints_what_sh_prints
+test_a_distant_second_author_is_not_reached
+test_two_weeks_of_commits_are_shown
+test_the_two_weeks_end_at_an_older_commit
+test_a_near_second_author_ends_the_list
+test_one_author
+test_half_the_terminal_is_shown
 test_collision
 test_merge_on_the_branch
 test_conflict_after_a_merge

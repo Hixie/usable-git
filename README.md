@@ -44,6 +44,9 @@ git config --global rerere.enabled true
 `logs`
 
   Show recent commits in one line each, with relative time and author.
+  It shows the largest of 10 commits, the commits from the last two
+  weeks, and half the terminal's height, stopping sooner once at least
+  10 commits and two authors are shown.
   Commits that are not yet on upstream/main carry a `+` in the left
   margin. Those commits are also replayed onto that branch to find
   where a rebase would stop, and the ID of the commit it would fail to

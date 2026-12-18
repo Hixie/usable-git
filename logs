@@ -36,10 +36,12 @@ oldest commit shown. Reverse video needs the commit IDs and color, so
 --no-hash and --no-color both turn it off.
 
 Options:
-  -n, --count N       Show N commits. The default is at least 10, expanded
-                      when needed to include at least two authors.
-  --min-authors N     In the default count, include enough commits to show N
-                      authors when the history contains that many. Default: 2.
+  -n, --count N       Show N commits. By default, show the largest of 10,
+                      the commits from the last two weeks, and half the
+                      terminal's height, stopping sooner once at least 10
+                      commits and two authors are shown.
+  --min-authors N     Stop the default count sooner once N authors are
+                      shown, rather than two. Default: 2.
   --date STYLE        Use a git log date style. Default: relative.
   --color WHEN        Color output: auto, always, or never. Default: auto.
   --no-color          Same as --color=never.
@@ -225,34 +227,54 @@ if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
   exit 0
 fi
 
+# stty reads the terminal from its standard input, which is the terminal
+# standard output goes to. A terminal of unknown size, which stty reports as
+# 0 by 0, counts as 24 by 80.
+term_height=0
+term_width=0
+if [ -t 1 ]; then
+  { term_size=$(stty size <&9 2>/dev/null) || term_size=; } 9<&1
+  case $term_size in
+    [123456789]*' '[123456789]*)
+      ;;
+    *)
+      term_size='24 80'
+      ;;
+  esac
+  term_height=${term_size% *}
+  term_width=${term_size#* }
+fi
+
+now=$(date +%s)
+
+# The default count is the largest of default_count, half the terminal's
+# height, and the commits at the top of the log made in the last two weeks,
+# which end at the first older commit past the other two. It stops sooner
+# once at least default_count commits and min_authors authors are shown.
 if [ "$count_was_set" -eq 0 ]; then
   count=$(
-    git --no-pager log --format='%an' "$@" |
-      awk -v minimum="$default_count" -v minimum_authors="$min_authors" '
+    git --no-pager log --format='%ct %an' "$@" |
+      awk -v minimum="$default_count" -v minimum_authors="$min_authors" \
+        -v cutoff="$(( now - 14 * 24 * 60 * 60 ))" \
+        -v half_height="$(( term_height / 2 ))" '
         BEGIN {
-          count = 0
-          author_count = 0
-          printed = 0
+          limit = (half_height > minimum) ? half_height : minimum
         }
-        {
-          count++
-          if (!seen[$0]++) {
-            author_count++
-          }
-          if (count >= minimum && author_count >= minimum_authors) {
-            print count
-            printed = 1
-            exit
-          }
+        $1 >= cutoff {
+          recent = NR
+        }
+        !seen[substr($0, index($0, " ") + 1)]++ {
+          author_count++
+        }
+        NR >= minimum && author_count >= minimum_authors ||
+          NR > limit && NR > recent {
+          exit
         }
         END {
-          if (!printed) {
-            if (count < minimum) {
-              print count
-            } else {
-              print minimum
-            }
+          if (recent > limit) {
+            limit = recent
           }
+          print (NR < limit) ? NR : limit
         }
       '
   )
@@ -269,24 +291,6 @@ case $color in
     fi
     ;;
 esac
-
-if [ -t 1 ]; then
-  exec 9<&1
-  term_width=$(stty size <&9 2>/dev/null | cut -d' ' -f2)
-  exec 9<&-
-  case $term_width in
-    ''|*[!0123456789]*)
-      term_width=$(tput cols 2>/dev/null || echo 80)
-      ;;
-  esac
-  case $term_width in
-    ''|*[!0123456789]*)
-      term_width=80
-      ;;
-  esac
-else
-  term_width=0
-fi
 
 if [ "$date_style" = relative ]; then
   date_format='%cr'
@@ -385,7 +389,6 @@ if [ -n "$paths" ]; then
   # disk, untouched.
   name_list=${paths%"$field_separator"}
   name_list=$(printf '%s' "$name_list" | tr '\001-\036\177' '[?*]')
-  now=$(date +%s)
   if [ -n "$newest" ]; then
     age=$(relative_age "$(( now - newest ))")
   else
