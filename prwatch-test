@@ -19,6 +19,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -6223,35 +6224,102 @@ def a_webhook_that_cannot_be_read_loses_the_relay():
 
 
 @case
-def a_relay_is_connected_to_and_kept_alive():
-    """A watch connects over TCP, and asks the kernel to notice a dead peer.
+def a_relay_is_connected_to_over_tls_and_kept_alive():
+    """A watch connects over TLS 1.3 to a relay whose certificate names it,
+    and asks the kernel to notice a dead peer. A relay that speaks plain TCP
+    is not connected to once it sends a webhook.
 
-    The relay here listens on the loopback address of this machine.
+    The relays here listen on the loopback address of this machine, with a
+    certificate made for the case that names localhost and that the watch
+    is told to trust through SSL_CERT_FILE.
     """
-    server = socket.create_server(("127.0.0.1", 0))
-    port = server.getsockname()[1]
-    relay = prwatch.Relay(f"127.0.0.1:{port}")
-    theirs, _ = server.accept()
-    theirs.sendall(delivery({"repository": {"id": 7}}, "push"))
-    theirs.close()
-    server.close()
-    heard = hear(relay)
+    problems = []
+    with tempfile.TemporaryDirectory() as scratch:
+        key = Path(scratch, "key.pem")
+        certificate = Path(scratch, "certificate.pem")
+        made = subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+             "ec_paramgen_curve:P-384", "-nodes", "-days", "1", "-subj",
+             "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+             "-keyout", str(key), "-out", str(certificate)],
+            capture_output=True)
+        if made.returncode != 0:
+            print("FAIL a relay is connected to over TLS and kept alive: no "
+                  f"certificate was made: {made.stderr.decode()}")
+            return False
+        # Each Relay reads SSL_CERT_FILE on its own thread while it
+        # connects, and connect() below waits until that is done, so the
+        # variable can be restored once the last of them returns.
+        trusted = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = str(certificate)
+        spoken = []
+
+        def connect(host, tls=ssl.TLSVersion.TLSv1_3):
+            """A Relay connected to `host` at a server on the loopback
+            address that speaks `tls`, or plain TCP if that is None, and
+            that sends one webhook once the TLS handshake, if any, is
+            done. What the watch's end of each connection spoke is kept in
+            `spoken`."""
+            server = socket.create_server(("127.0.0.1", 0))
+            relay = prwatch.Relay(f"{host}:{server.getsockname()[1]}")
+            theirs, _ = server.accept()
+            server.close()
+            if tls is not None:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.minimum_version = context.maximum_version = tls
+                context.load_cert_chain(certificate, key)
+                try:
+                    theirs = context.wrap_socket(theirs, server_side=True)
+                except ssl.SSLError:
+                    relay.ready.wait()
+                    return relay
+            theirs.sendall(delivery({"repository": {"id": 7}}, "push"))
+            relay.ready.wait()
+            spoken.append(relay.connection and relay.connection.version())
+            theirs.close()
+            return relay
+
+        try:
+            relay = connect("localhost")
+            heard = [hear(relay), hear(relay)]
+            refused = {
+                "a certificate that does not name the host":
+                    connect("127.0.0.1"),
+                "a relay that speaks TLS 1.2": connect(
+                    "localhost", ssl.TLSVersion.TLSv1_2),
+                "a relay that speaks plain TCP": connect("localhost", None),
+            }
+        finally:
+            if trusted is None:
+                os.environ.pop("SSL_CERT_FILE")
+            else:
+                os.environ["SSL_CERT_FILE"] = trusted
+        refused["a certificate nobody said to trust"] = connect("localhost")
+    if heard != [("push", {"repository": {"id": 7}}),
+                 f"the webhook relay at {relay.address} closed the "
+                 "connection"]:
+        problems.append(f"it heard {heard!r}")
+    if spoken[0] != "TLSv1.3":
+        problems.append(f"it spoke {spoken[0]}")
     keepalive = relay.connection.getsockopt(socket.SOL_SOCKET,
                                             socket.SO_KEEPALIVE)
     # macOS numbers the idle time 0x10, whether or not Python names it.
     idle = getattr(socket, "TCP_KEEPIDLE", 0x10)
     timing = [relay.connection.getsockopt(socket.IPPROTO_TCP, option)
               for option in (idle, socket.TCP_KEEPINTVL, socket.TCP_KEEPCNT)]
-    nobody = prwatch.Relay(f"127.0.0.1:{port}")
-    nobody.ready.wait()
-    problems = []
-    if heard != ("push", {"repository": {"id": 7}}):
-        problems.append(f"it heard {heard!r}")
     if not keepalive:
         problems.append("the connection is not kept alive")
     if timing != [60, 10, 6]:
         problems.append(f"the probes are timed {timing}, not [60, 10, 6]")
-    if "cannot be connected to" not in (nobody.lost or ""):
+    for name, refusal in refused.items():
+        if "cannot be connected to over TLS" not in (refusal.lost or ""):
+            problems.append(f"{name}: {refusal.lost}")
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    server.close()
+    nobody = prwatch.Relay(f"127.0.0.1:{port}")
+    nobody.ready.wait()
+    if "cannot be connected to:" not in (nobody.lost or ""):
         problems.append(f"a relay nobody listens for: {nobody.lost}")
     try:
         prwatch.Relay("no-port-here")
@@ -6259,7 +6327,7 @@ def a_relay_is_connected_to_and_kept_alive():
     except SystemExit as complaint:
         if "HOST:PORT" not in str(complaint):
             problems.append(f"an address with no port: {complaint}")
-    return report("a relay is connected to over TCP and kept alive",
+    return report("a relay is connected to over TLS and kept alive",
                   problems, "")
 
 

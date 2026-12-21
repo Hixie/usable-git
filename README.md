@@ -290,7 +290,7 @@ git config --global rerere.enabled true
   `--once`.
 
   Add `--github-webhook-relay HOST:PORT` where a relay passes on GitHub's
-  webhooks over the network, and the watch takes each change from the
+  webhooks over TLS, and the watch takes each change from the
   webhook that announces it, rather than polling for changes.
 
   `prwatch --help` is the full reference, for you or for an agent that

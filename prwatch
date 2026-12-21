@@ -19,6 +19,7 @@ import queue
 import re
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -476,18 +477,24 @@ LISTENING FOR WEBHOOKS
   commit, and the checks and workflow runs of its head commit that the
   watch already holds.
 
-  The relay is a TCP server. It sends every webhook to each watch connected
-  to it, and a watch sends it nothing. Each webhook is sent as its length in
-  bytes, at most 26 MiB, as an unsigned 32-bit number with the most
-  significant byte first, followed by that many bytes: the HTTP request
-  GitHub made to deliver the webhook, as it arrived, from the request line
-  to the end of the body. The watch takes the event from the X-GitHub-Event
-  header, and the payload from the body, which holds the JSON either alone
-  or in the payload field of a form, as the webhook was set to send it. The
-  watch passes over webhooks about other repositories. It does not check
-  their signatures, so only a relay that checks them keeps out webhooks that
-  GitHub did not send. The connection does not use TLS, so it is private
-  only where the network it crosses is, such as a VPN.
+  The relay is a TLS 1.3 server. It sends every webhook to each watch
+  connected to it, and a watch sends it nothing once the TLS handshake is
+  done. Each webhook is sent as its length in bytes, at most 26 MiB, as an
+  unsigned 32-bit number with the most significant byte first, followed by
+  that many bytes: the HTTP request GitHub made to deliver the webhook, as
+  it arrived, from the request line to the end of the body. The watch takes
+  the event from the X-GitHub-Event header, and the payload from the body,
+  which holds the JSON either alone or in the payload field of a form, as
+  the webhook was set to send it. The watch passes over webhooks about other
+  repositories. It does not check their signatures, so only a relay that
+  checks them keeps out webhooks that GitHub did not send. The relay's
+  certificate has to name HOST, and has to be signed by a certificate
+  authority that Python's OpenSSL trusts, which is not necessarily one the
+  operating system trusts. The SSL_CERT_FILE and SSL_CERT_DIR environment
+  variables choose which authorities those are. When a server does not
+  answer in TLS, such as a relay that sends its webhooks over plain TCP,
+  the watch waits for it to send something, and then reports that it
+  cannot be connected to over TLS.
 
   GitHub does not promise to deliver webhooks in order. A webhook that puts
   an item earlier than the one held is passed over when GitHub stamped both
@@ -1181,7 +1188,12 @@ class Relay:
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         for option, value in KEEPALIVE.items():
             connection.setsockopt(socket.IPPROTO_TCP, option, value)
-        return connection
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        try:
+            return context.wrap_socket(connection, server_hostname=host)
+        except OSError as error:
+            raise RelayLost(f"cannot be connected to over TLS: {error}")
 
     def close(self):
         """End the connection, which ends the thread reading it."""
