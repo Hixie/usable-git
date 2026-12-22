@@ -289,6 +289,11 @@ git config --global rerere.enabled true
   any run finishes, but only a line that calls for a response ends
   `--once`.
 
+  Add `--worktree NAME` where the agent works in a named worktree, and
+  each line names the pull request as `NAME #1234` rather than `#1234`,
+  so that the agent and anyone reading its reports see which worktree
+  the pull request is for.
+
   Add `--github-webhook-relay HOST:PORT` where a relay passes on GitHub's
   webhooks over TLS, and the watch takes each change from the
   webhook that announces it, rather than polling for changes.

@@ -68,6 +68,8 @@ EVENTS
   happens, where the number is the pull request's, so that the output of two
   watches running at once can be told apart. A line that begins with spaces
   is a continuation of the line above it, and carries no number of its own.
+  With --worktree J0, each line names the pull request as `J0 #NUMBER`
+  instead, so that whoever reads it can tell which worktree it came from.
 
   Only the events that call for a response are printed, so that each line
   is worth waking for. --verbose prints every event, and so does --status.
@@ -2215,8 +2217,11 @@ class Watcher:
         # the tag padded so that the messages line up. A number too wide for
         # the padding pushes its own line out rather than being cut short. A
         # continuation line carries neither number nor tag, and is indented to
-        # where the message starts.
-        self.label = (f"#{number}" if number else "#?").ljust(6)
+        # where the message starts. With --worktree, the worktree's name and
+        # a space come before the number.
+        worktree = self.options.worktree
+        self.label = (f"{worktree} " if worktree else "") + \
+            (f"#{number}" if number else "#?").ljust(6)
         self.indent = " " * len(f"00:00 {self.label} {'':<9}")
 
     # -- output ------------------------------------------------------------
@@ -4103,6 +4108,10 @@ def main(argv):
                         help="pull request number, URL, or owner/repo#N; "
                              "defaults to the one for the current branch")
     parser.add_argument("--repo", help="owner/repo, or host/owner/repo")
+    parser.add_argument("--worktree", metavar="NAME",
+                        help="the worktree the pull request's branch is in; "
+                             "each line then names the pull request as "
+                             "`NAME #NUMBER`")
     parser.add_argument("--expect", metavar="SHA",
                         help="the commit you believe you pushed; MISMATCH "
                              "and MATCH lines say whether the head is it")

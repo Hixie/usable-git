@@ -57,7 +57,7 @@ class Options:
                         require_review=None, excerpt=300,
                         for_seconds=None, github_webhook_relay=None,
                         landed=False, landed_workflow=None,
-                        landed_grace=None)
+                        landed_grace=None, worktree=None)
         defaults.update(overrides)
         self.__dict__.update(defaults)
 
@@ -6365,6 +6365,45 @@ def status_does_not_connect_to_the_relay():
     if "webhook relay at down:1 cannot be connected to" not in down:
         problems.append(f"a relay that is down: {down}")
     return report("--status does not connect to the relay, and a watch does",
+                  problems, "")
+
+
+@case
+def worktree_names_the_pull_request_on_every_line():
+    """--worktree puts the worktree's name before the number on each line.
+
+    Continuation lines stay indented to where the message starts, and a
+    watch without --worktree names the pull request by its number alone.
+    """
+    clock = Clock()
+    real = prwatch.time
+    prwatch.time = clock
+    lines = {}
+    try:
+        for worktree in ("J0", None):
+            watcher = prwatch.Watcher(prwatch.GitHub("github.com"), "o", "r",
+                                      10826, Options(worktree=worktree))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                watcher.emit("FAIL", "lint failed", notes=["see the log"])
+                watcher.name(None)
+                watcher.emit("FAIL", "lint failed")
+            lines[worktree] = out.getvalue().splitlines()
+    finally:
+        prwatch.time = real
+    problems = []
+    named, unnamed = lines["J0"], lines[None]
+    if [line[6:] for line in named] != [
+            "J0 #10826 FAIL     lint failed",
+            "                   see the log",
+            "J0 #?     FAIL     lint failed"]:
+        problems.append(f"with --worktree J0: {named}")
+    if [line[6:] for line in unnamed] != [
+            "#10826 FAIL     lint failed",
+            "                see the log",
+            "#?     FAIL     lint failed"]:
+        problems.append(f"without --worktree: {unnamed}")
+    return report("--worktree names the pull request on every line",
                   problems, "")
 
 
